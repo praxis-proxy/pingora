@@ -796,8 +796,15 @@ mod tests {
 
     #[test]
     fn test_non_ascii() {
-        let resp = build_response(CACHE_CONTROL, "püblic=💖, max-age=\"💯\"");
-        let cc = CacheControl::from_resp_headers(&resp).unwrap();
+        // Construct obs-text as wire bytes: HeaderValue's string conversion
+        // deliberately accepts only ASCII in recent versions of http.
+        let mut resp = response::Builder::new().body(()).unwrap();
+        resp.headers_mut().insert(
+            CACHE_CONTROL,
+            HeaderValue::from_bytes("püblic=💖, max-age=\"💯\"".as_bytes()).unwrap(),
+        );
+        let (parts, _) = resp.into_parts();
+        let cc = CacheControl::from_resp_headers(&parts).unwrap();
 
         // Not considered valid registered directive keys / values
         assert!(!cc.public());

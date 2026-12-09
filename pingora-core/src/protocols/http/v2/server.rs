@@ -48,6 +48,12 @@ use crate::{Error, ErrorType, OrErr, Result};
 
 const BODY_BUF_LIMIT: usize = 1024 * 64;
 
+// Lifetime budgets, including headers already flushed, bound the informational
+// queue even when the connection driver cannot make progress. Header sizes use
+// RFC 9113's decoded header-list accounting (32 bytes overhead per field).
+const MAX_INFORMATIONAL_RESPONSES: usize = 16;
+const MAX_INFORMATIONAL_HEADER_BYTES: usize = 64 * 1024;
+
 type H2Connection<S> = server::Connection<S, Bytes>;
 
 pub use h2::server::Builder as H2Options;
@@ -291,6 +297,9 @@ pub struct HttpSession {
     pub write_timeout: Option<Duration>,
     // How long to wait when draining (discarding) request body
     total_drain_timeout: Option<Duration>,
+    ignore_info_resp: bool,
+    informational_responses: usize,
+    informational_header_bytes: usize,
 }
 
 /// The outcome of accepting the next event on an HTTP/2 downstream connection.
@@ -499,6 +508,9 @@ impl HttpSession {
             digest,
             write_timeout: None,
             total_drain_timeout: None,
+            ignore_info_resp: false,
+            informational_responses: 0,
+            informational_header_bytes: 0,
         })))
     }
 
@@ -612,10 +624,20 @@ impl HttpSession {
     // the write_* don't have timeouts because the actual writing happens on the connection
     // not here.
 
+    /// Ignore informational responses, except 100 when the request has
+    /// `Expect: 100-continue`. HTTP/2 always ignores 101 Switching Protocols.
+    pub fn set_ignore_info_resp(&mut self, ignore: bool) {
+        self.ignore_info_resp = ignore;
+    }
+
     /// Write the response header to the client.
     /// # the `end` flag
-    /// `end` marks the end of this session.
+    /// For a final response, `end` marks the end of this session.
     /// If the `end` flag is set, no more header or body can be sent to the client.
+    /// Informational responses leave the stream and final response slot open,
+    /// regardless of `end`. At most 16 informational responses and 64 KiB of
+    /// decoded informational headers (including 32 bytes per field) may be
+    /// enqueued over a stream's lifetime. Exceeding either limit returns an error.
     pub fn write_response_header(
         &mut self,
         mut header: Box<ResponseHeader>,
@@ -626,16 +648,42 @@ impl HttpSession {
             return Ok(());
         }
 
-        if header.status.is_informational() {
-            // ignore informational response 1xx header because send_response() can only be called once
-            // https://github.com/hyperium/h2/issues/167
-            debug!("ignoring informational headers");
+        if header.status == StatusCode::SWITCHING_PROTOCOLS {
+            // HTTP/2 cannot switch protocols with an HTTP/1.1 upgrade response.
+            debug!("ignoring HTTP/1.1 switching protocols header");
             return Ok(());
         }
 
         if self.response_written.as_ref().is_some() {
             warn!("Response header is already sent, cannot send again");
             return Ok(());
+        }
+
+        if header.status.is_informational() {
+            let expect_continue = self
+                .request_header
+                .headers
+                .get(header::EXPECT)
+                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+            if self.ignore_info_resp && !(header.status == StatusCode::CONTINUE && expect_continue)
+            {
+                return Ok(());
+            }
+
+            // Read nominations before removing Connection itself. TE is never
+            // meaningful on a response, including the otherwise legal trailers.
+            let connection_options = header
+                .headers
+                .get_all(header::CONNECTION)
+                .iter()
+                .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+                .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok())
+                .collect::<Vec<_>>();
+            for name in connection_options {
+                header.remove_header(&name);
+            }
+            header.remove_header(&header::TE);
+            header.remove_header(&header::CONTENT_LENGTH);
         }
 
         /* update headers */
@@ -649,8 +697,33 @@ impl HttpSession {
         header.remove_header(&HeaderName::from_static("keep-alive"));
         header.remove_header(&HeaderName::from_static("proxy-connection"));
 
-        let resp = Response::from_parts(header.as_owned_parts(), ());
+        if header.status.is_informational() {
+            // Include :status, which is not in HeaderMap. Saturation makes the
+            // comparison safe even for unusually large application headers.
+            let bytes = header.headers.iter().fold(42usize, |total, (name, value)| {
+                total.saturating_add(32 + name.as_str().len() + value.as_bytes().len())
+            });
+            let total_bytes = self.informational_header_bytes.saturating_add(bytes);
+            if self.informational_responses >= MAX_INFORMATIONAL_RESPONSES
+                || total_bytes > MAX_INFORMATIONAL_HEADER_BYTES
+            {
+                return Error::e_explain(
+                    ErrorType::WriteError,
+                    "h2 informational response count or header size limit exceeded",
+                );
+            }
+            self.send_response
+                .send_informational(Response::from_parts(header.as_owned_parts(), ()))
+                .or_err(
+                    ErrorType::WriteError,
+                    "while writing h2 informational response to downstream",
+                )?;
+            self.informational_responses += 1;
+            self.informational_header_bytes = total_bytes;
+            return Ok(());
+        }
 
+        let resp = Response::from_parts(header.as_owned_parts(), ());
         let body_writer = self.send_response.send_response(resp, end).or_err(
             ErrorType::WriteError,
             "while writing h2 response to downstream",
@@ -1714,6 +1787,270 @@ mod test {
 
         drop(connection);
         client.await.unwrap();
+    }
+
+    // Leave the server connection undriven after accepting the request. This
+    // lets budget tests model a completely stalled downstream deterministically.
+    async fn informational_test_session() -> (
+        HttpSession,
+        H2Connection<Stream>,
+        h2::SendStream<Bytes>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client, server) = duplex(65536);
+        let (upload_tx, upload_rx) = oneshot::channel();
+        let client = tokio::spawn(async move {
+            let (sender, connection) = h2::client::handshake(client).await.unwrap();
+            let mut connection = std::pin::pin!(connection);
+            let exchange = async move {
+                let mut sender = sender.ready().await.unwrap();
+                let request = Request::builder()
+                    .uri("https://example.com/")
+                    .body(())
+                    .unwrap();
+                let (response, upload) = sender.send_request(request, false).unwrap();
+                upload_tx.send(upload).unwrap();
+                let _ = response.await;
+                // Keep driving even if the response completes or is reset.
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                _ = &mut connection => {},
+                _ = exchange => {},
+            }
+        });
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let accepted = HttpSession::from_h2_conn(&mut connection, Arc::new(Digest::default()))
+            .await
+            .unwrap()
+            .unwrap();
+        let H2Accept::Session(session) = accepted else {
+            panic!("expected a valid request");
+        };
+        (session, connection, upload_rx.await.unwrap(), client)
+    }
+
+    #[tokio::test]
+    async fn test_informational_count_and_byte_limits_with_stalled_downstream() {
+        timeout(Duration::from_secs(3), async {
+            for size_limit in [false, true] {
+                let (mut session, _connection, _upload, client) =
+                    informational_test_session().await;
+                let mut header = ResponseHeader::build(103, None).unwrap();
+                if size_limit {
+                    header.insert_header("x-large", "a".repeat(4096)).unwrap();
+                }
+                let mut accepted = 0;
+                while session.write_response_header_ref(&header, true).is_ok() {
+                    accepted += 1;
+                    assert!(accepted <= MAX_INFORMATIONAL_RESPONSES);
+                }
+                if size_limit {
+                    assert!(accepted > 1 && accepted < MAX_INFORMATIONAL_RESPONSES);
+                } else {
+                    assert_eq!(accepted, MAX_INFORMATIONAL_RESPONSES);
+                }
+                let counts = (
+                    session.informational_responses,
+                    session.informational_header_bytes,
+                );
+                assert!(counts.1 <= MAX_INFORMATIONAL_HEADER_BYTES);
+                assert!(session.write_response_header_ref(&header, false).is_err());
+                assert_eq!(
+                    counts,
+                    (
+                        session.informational_responses,
+                        session.informational_header_bytes
+                    )
+                );
+                assert!(!session.ended);
+                assert!(session.response_written().is_none());
+                // Hitting the budget must still allow an error/final response.
+                session
+                    .write_response_header_ref(&ResponseHeader::build(502, None).unwrap(), true)
+                    .unwrap();
+                client.abort();
+                let _ = client.await;
+            }
+            let (mut session, _connection, _upload, client) = informational_test_session().await;
+            let mut header = ResponseHeader::build(103, None).unwrap();
+            header
+                .insert_header("x-large", "a".repeat(MAX_INFORMATIONAL_HEADER_BYTES))
+                .unwrap();
+            assert!(session.write_response_header_ref(&header, false).is_err());
+            assert_eq!(session.informational_responses, 0);
+            assert_eq!(session.informational_header_bytes, 0);
+            client.abort();
+            let _ = client.await;
+        })
+        .await
+        .expect("stalled downstream budgets must not block");
+    }
+
+    #[tokio::test]
+    async fn test_informational_ignored_without_expect_continue() {
+        timeout(Duration::from_secs(3), async {
+            let (session, _connection, _upload, client) = informational_test_session().await;
+            let mut session = crate::protocols::http::server::Session::new_http2(session);
+            session.set_ignore_info_resp(true);
+            for _ in 0..MAX_INFORMATIONAL_RESPONSES + 1 {
+                for status in [100, 103] {
+                    session
+                        .write_response_header(Box::new(
+                            ResponseHeader::build(status, None).unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            }
+            let crate::protocols::http::server::Session::H2(mut session) = session else {
+                unreachable!()
+            };
+            assert_eq!(session.informational_responses, 0);
+            assert_eq!(session.informational_header_bytes, 0);
+            // Toggling back must allow ordinary informational responses.
+            session.set_ignore_info_resp(false);
+            session
+                .write_response_header_ref(&ResponseHeader::build(103, None).unwrap(), true)
+                .unwrap();
+            assert_eq!(session.informational_responses, 1);
+            client.abort();
+            let _ = client.await;
+        })
+        .await
+        .expect("ignoring informational headers must not block");
+    }
+
+    /// RFC 9110 sections 10.1.1 and 15.2: interim headers leave the stream open.
+    #[tokio::test]
+    async fn test_informational_headers_before_waiting_upload() {
+        for ignore in [false, true] {
+            timeout(
+                Duration::from_secs(5),
+                informational_headers_before_waiting_upload(ignore),
+            )
+            .await
+            .expect("informational upload exchange must complete");
+        }
+    }
+
+    async fn informational_headers_before_waiting_upload(ignore: bool) {
+        let (client, server) = duplex(65536);
+        let client_task = tokio::spawn(async move {
+            let (sender, connection) = h2::client::handshake(client).await.unwrap();
+            let driver = tokio::spawn(connection);
+            let mut sender = sender.ready().await.unwrap();
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri("https://example.com/upload")
+                .header(header::EXPECT, "100-continue")
+                .body(())
+                .unwrap();
+            let (mut response, mut upload) = sender.send_request(request, false).unwrap();
+            let expected: &[u16] = if ignore { &[100] } else { &[103, 100] };
+            for &status in expected {
+                let interim = timeout(
+                    Duration::from_secs(3),
+                    std::future::poll_fn(|cx| response.poll_informational(cx)),
+                )
+                .await
+                .expect("informational headers must arrive before any request DATA")
+                .unwrap()
+                .unwrap();
+                assert_eq!(interim.status().as_u16(), status);
+                assert!(!interim.headers().contains_key(header::CONNECTION));
+                assert!(!interim.headers().contains_key(header::TRANSFER_ENCODING));
+                for name in [
+                    "content-length",
+                    "te",
+                    "x-hop-one",
+                    "x-hop-two",
+                    "keep-alive",
+                    "proxy-connection",
+                    "upgrade",
+                ] {
+                    assert!(!interim.headers().contains_key(name), "leaked {name}");
+                }
+                if status == 103 {
+                    assert_eq!(interim.headers()["link"], "</style.css>; rel=preload");
+                }
+            }
+            upload.send_data(Bytes::from_static(b"body"), true).unwrap();
+            let final_response = timeout(Duration::from_secs(3), async {
+                let mut response = response.await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+                assert_eq!(response.body_mut().data().await.unwrap().unwrap(), "done");
+                assert!(response.body_mut().data().await.is_none());
+            })
+            .await;
+            driver.abort();
+            let _result = driver.await;
+            final_response.expect("final response must complete after upload");
+        });
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+        let mut handlers = Vec::new();
+        while let Some(accepted) = HttpSession::from_h2_conn(&mut connection, digest.clone())
+            .await
+            .unwrap()
+        {
+            let H2Accept::Session(http) = accepted else {
+                continue;
+            };
+            handlers.push(tokio::spawn(async move {
+                let mut http = crate::protocols::http::server::Session::new_http2(http);
+                http.set_ignore_info_resp(ignore);
+                let crate::protocols::http::server::Session::H2(mut http) = http else {
+                    unreachable!();
+                };
+                let mut hints = ResponseHeader::build(103, None).unwrap();
+                hints
+                    .append_header(header::CONNECTION, " keep-alive, x-hop-one ")
+                    .unwrap();
+                hints
+                    .append_header(header::CONNECTION, "x-hop-two, upgrade")
+                    .unwrap();
+                hints.insert_header("x-hop-one", "secret").unwrap();
+                hints.insert_header("x-hop-two", "secret").unwrap();
+                hints.insert_header(header::TE, "trailers").unwrap();
+                hints.insert_header(header::CONTENT_LENGTH, "999").unwrap();
+                hints.insert_header("keep-alive", "timeout=1").unwrap();
+                hints
+                    .insert_header("proxy-connection", "keep-alive")
+                    .unwrap();
+                hints.insert_header(header::UPGRADE, "websocket").unwrap();
+                hints
+                    .insert_header("link", "</style.css>; rel=preload")
+                    .unwrap();
+                hints
+                    .insert_header(header::TRANSFER_ENCODING, "chunked")
+                    .unwrap();
+                http.write_response_header(Box::new(hints), true).unwrap();
+                assert!(http.response_written().is_none());
+                assert!(!http.ended);
+                assert!(http.send_response_body.is_none());
+                assert_eq!(http.informational_responses, usize::from(!ignore));
+                http.write_response_header(
+                    Box::new(ResponseHeader::build(101, None).unwrap()),
+                    true,
+                )
+                .unwrap();
+                let mut http = crate::protocols::http::server::Session::new_http2(http);
+                http.write_continue_response().await.unwrap();
+                assert_eq!(http.read_request_body().await.unwrap().unwrap(), "body");
+                http.write_response_header(Box::new(ResponseHeader::build(200, None).unwrap()))
+                    .await
+                    .unwrap();
+                http.write_response_body(Bytes::from_static(b"done"), true)
+                    .await
+                    .unwrap();
+            }));
+        }
+        client_task.await.unwrap();
+        for handler in handlers {
+            handler.await.unwrap();
+        }
     }
 
     #[tokio::test]
