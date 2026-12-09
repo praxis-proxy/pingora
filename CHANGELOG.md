@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Send HTTP/2 informational responses, including `100 Continue`, before the final
+  response so clients waiting to upload can proceed. Interim headers keep the
+  stream open and do not consume the final response slot.
+- Honor the informational-response ignore setting on HTTP/2, remove interim
+  framing and connection-specific headers, and bound interim headers to 16
+  responses and 64 KiB per stream.
+- Construct the non-ASCII cache-control test fixture from wire bytes, compatible
+  with http versions that reject non-ASCII string header conversions.
+
 ## [0.9.0](https://github.com/cloudflare/pingora/compare/0.8.0...0.9.0) - 2026-09-04
 
 ### ✨ Highlights
