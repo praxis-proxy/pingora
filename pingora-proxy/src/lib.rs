@@ -619,6 +619,14 @@ where
     /// Whether proxy task filtering has seen a downstream header that switches the
     /// connection to raw bytes: a 101 upgrade, or a 2xx to CONNECT on HTTP/1.
     downstream_task_seen_upgraded: bool,
+    /// Whether the `ProxyHttp` implementation asked the proxy to hold the
+    /// final downstream response header until the response body is safe to
+    /// commit (see [`Session::set_response_header_hold`]).
+    response_header_hold: bool,
+    /// The response header held back from the downstream while
+    /// [`Session::response_header_hold`] is armed. `None` until a stashable
+    /// header passes the downstream task filter.
+    held_response_header: Option<Box<ResponseHeader>>,
     /// Upstream write pending time. Set by proxy layer (HTTP/1.x only).
     upstream_write_pending_time: Duration,
     /// Flag that is set when the shutdown process has begun.
@@ -652,9 +660,88 @@ where
             upstream_body_bytes_received: 0,
             upstream_body_bytes_sent: None,
             downstream_task_seen_upgraded: false,
+            response_header_hold: false,
+            held_response_header: None,
             upstream_write_pending_time: Duration::ZERO,
             shutdown_flag,
         }
+    }
+
+    /// Hold the downstream response header until the response can no longer
+    /// be rejected as a whole.
+    ///
+    /// When armed, the first non-informational response header whose task
+    /// does not end the stream is stashed instead of written downstream.
+    /// This lets a `ProxyHttp` implementation that buffers a bounded
+    /// response body still replace the entire response — status, headers,
+    /// and body — if a filter rejects while or after buffering, because no
+    /// downstream byte has been committed yet.
+    ///
+    /// The stash flushes immediately before the first task that carries
+    /// response body data or ends the stream, and is dropped when the
+    /// response fails, leaving the error path free to write its own
+    /// complete response. Mid-stream body tasks that carry no data and do
+    /// not end the stream keep the header held.
+    ///
+    /// Arm this from `response_filter()` once the response's body mode is
+    /// known; the flag takes effect for the same batch of tasks that is
+    /// written after the filter returns.
+    pub fn set_response_header_hold(&mut self, hold: bool) {
+        self.response_header_hold = hold;
+    }
+
+    /// Whether the downstream response header hold is armed.
+    pub fn response_header_hold(&self) -> bool {
+        self.response_header_hold
+    }
+
+    /// The response header currently held back from the downstream, if any.
+    pub fn held_response_header(&self) -> Option<&ResponseHeader> {
+        self.held_response_header.as_deref()
+    }
+
+    /// Apply the response-header hold to a batch of downstream tasks.
+    ///
+    /// Returns the tasks that should be written (or queued). With the hold
+    /// disarmed this is the input unchanged.
+    fn apply_response_header_hold(&mut self, tasks: Vec<HttpTask>) -> Vec<HttpTask> {
+        if !self.response_header_hold {
+            return tasks;
+        }
+        let mut out = Vec::with_capacity(tasks.len() + 1);
+        for task in tasks {
+            match task {
+                HttpTask::Header(header, end) if !end && !header.status.is_informational() => {
+                    // Stash (replacing any stale header from an earlier
+                    // attempt): not written until the body is safe to commit.
+                    self.held_response_header = Some(header);
+                }
+                HttpTask::Body(data, end) => {
+                    let has_data = data.as_ref().is_some_and(|d| !d.is_empty());
+                    if !has_data && !end {
+                        // A suppressed mid-stream chunk: keep holding.
+                        continue;
+                    }
+                    if let Some(header) = self.held_response_header.take() {
+                        out.push(HttpTask::Header(header, false));
+                    }
+                    out.push(HttpTask::Body(data, end));
+                }
+                HttpTask::Failed(_) => {
+                    // The exchange is failing: drop the held header so the
+                    // error path can write its own complete response.
+                    self.held_response_header = None;
+                    out.push(task);
+                }
+                other => {
+                    if let Some(header) = self.held_response_header.take() {
+                        out.push(HttpTask::Header(header, false));
+                    }
+                    out.push(other);
+                }
+            }
+        }
+        out
     }
 
     /// Run upstream module filters on the given [`HttpTask`].
@@ -868,7 +955,10 @@ where
         self.downstream_response_task_filter(&mut task, &mut seen_upgraded)
             .await?;
         self.downstream_task_seen_upgraded = seen_upgraded;
-        self.downstream_session.send_downstream_proxy_task(task);
+        let tasks = self.apply_response_header_hold(vec![task]);
+        for task in tasks {
+            self.downstream_session.send_downstream_proxy_task(task);
+        }
         Ok(())
     }
 
@@ -907,6 +997,12 @@ where
                 .await?;
         }
         self.downstream_task_seen_upgraded = seen_upgraded;
+        let tasks = self.apply_response_header_hold(tasks);
+        if tasks.is_empty() {
+            // Everything was stashed or suppressed: no downstream write can
+            // complete the response yet.
+            return Ok(false);
+        }
         self.downstream_session.response_duplex_vec(tasks).await
     }
 
@@ -2973,6 +3069,189 @@ mod tests {
         let (status, data) = client.await.unwrap();
         assert_eq!(status, http::StatusCode::OK);
         assert_eq!(data, &b"tunnel"[..]);
+    }
+
+    fn ok_response_header() -> ResponseHeader {
+        ResponseHeader::build(200, Some(0)).unwrap()
+    }
+
+    async fn new_plain_request_session(written: Arc<Mutex<Vec<u8>>>) -> Session {
+        new_request_session(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", written).await
+    }
+
+    #[tokio::test]
+    async fn response_header_hold_stashes_header_until_body_data() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut session = new_plain_request_session(written.clone()).await;
+        session.set_response_header_hold(true);
+
+        // Header alone: stashed, nothing committed downstream.
+        let done = session
+            .write_response_tasks(vec![HttpTask::Header(
+                Box::new(ok_response_header()),
+                false,
+            )])
+            .await
+            .unwrap();
+        assert!(!done, "a stashed header alone cannot end the response");
+        assert!(written.lock().unwrap().is_empty());
+        assert!(session.response_written().is_none());
+        assert_eq!(
+            session.held_response_header().map(|h| h.status),
+            Some(http::StatusCode::OK)
+        );
+
+        // Suppressed mid-stream chunk: keep holding.
+        let done = session
+            .write_response_tasks(vec![HttpTask::Body(None, false)])
+            .await
+            .unwrap();
+        assert!(!done);
+        assert!(written.lock().unwrap().is_empty());
+        assert!(session.response_written().is_none());
+
+        // First real data: flush the held header, then the body.
+        let done = session
+            .write_response_tasks(vec![HttpTask::Body(Some(Bytes::from_static(b"hi")), true)])
+            .await
+            .unwrap();
+        assert!(done);
+        let wire = written.lock().unwrap().clone();
+        assert!(wire.starts_with(b"HTTP/1.1 200 OK"));
+        assert!(
+            wire.ends_with(b"hi"),
+            "body must follow the header: {wire:?}"
+        );
+        assert_eq!(
+            session.response_written().map(|h| h.status),
+            Some(http::StatusCode::OK)
+        );
+        assert!(session.held_response_header().is_none());
+    }
+
+    #[tokio::test]
+    async fn response_header_hold_flushes_header_at_end_of_stream_body() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut session = new_plain_request_session(written.clone()).await;
+        session.set_response_header_hold(true);
+
+        session
+            .write_response_tasks(vec![HttpTask::Header(
+                Box::new(ok_response_header()),
+                false,
+            )])
+            .await
+            .unwrap();
+        assert!(written.lock().unwrap().is_empty());
+
+        // An empty body that ends the stream still flushes the header.
+        session
+            .write_response_tasks(vec![HttpTask::Body(None, true)])
+            .await
+            .unwrap();
+        assert!(written.lock().unwrap().starts_with(b"HTTP/1.1 200 OK"));
+        assert!(session.held_response_header().is_none());
+    }
+
+    #[tokio::test]
+    async fn response_header_hold_drops_stash_on_failed_task() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut session = new_plain_request_session(written.clone()).await;
+        session.set_response_header_hold(true);
+
+        session
+            .write_response_tasks(vec![HttpTask::Header(
+                Box::new(ok_response_header()),
+                false,
+            )])
+            .await
+            .unwrap();
+        assert!(written.lock().unwrap().is_empty());
+
+        // A Failed task propagates its error and drops the held header so
+        // the error path can write its own complete response.
+        let err = session
+            .write_response_tasks(vec![HttpTask::Failed(pingora_core::Error::explain(
+                pingora_core::ErrorType::ReadError,
+                "boom",
+            ))])
+            .await
+            .unwrap_err();
+        assert_eq!(err.etype(), &pingora_core::ErrorType::ReadError);
+        // The held header is dropped so the error path can write its own response.
+        assert!(written.lock().unwrap().is_empty());
+        assert!(session.held_response_header().is_none());
+        assert!(session.response_written().is_none());
+    }
+
+    #[tokio::test]
+    async fn response_header_hold_writes_end_of_stream_header_immediately() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut session = new_plain_request_session(written.clone()).await;
+        session.set_response_header_hold(true);
+
+        // A header that ends the stream (HEAD-style) has no body phase to
+        // wait for: it must be written immediately.
+        session
+            .write_response_tasks(vec![HttpTask::Header(Box::new(ok_response_header()), true)])
+            .await
+            .unwrap();
+        assert!(written.lock().unwrap().starts_with(b"HTTP/1.1 200 OK"));
+        assert!(session.held_response_header().is_none());
+    }
+
+    #[tokio::test]
+    async fn response_header_hold_passes_informational_header_through() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut session = new_plain_request_session(written.clone()).await;
+        session.set_response_header_hold(true);
+
+        let mut informational = ResponseHeader::build(100, None).unwrap();
+        informational.insert_header("x-test", "early").unwrap();
+        session
+            .write_response_tasks(vec![HttpTask::Header(Box::new(informational), false)])
+            .await
+            .unwrap();
+        let wire = written.lock().unwrap().clone();
+        assert!(
+            wire.starts_with(b"HTTP/1.1 100"),
+            "1xx must pass through: {wire:?}"
+        );
+        assert!(session.held_response_header().is_none());
+    }
+
+    #[tokio::test]
+    async fn response_header_hold_keeps_only_the_latest_header() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut session = new_plain_request_session(written.clone()).await;
+        session.set_response_header_hold(true);
+
+        session
+            .write_response_tasks(vec![HttpTask::Header(
+                Box::new(ok_response_header()),
+                false,
+            )])
+            .await
+            .unwrap();
+
+        // A second header (e.g. a new upstream attempt) replaces the stash.
+        let mut later = ResponseHeader::build(201, Some(0)).unwrap();
+        later.insert_header("x-test", "second").unwrap();
+        session
+            .write_response_tasks(vec![HttpTask::Header(Box::new(later), false)])
+            .await
+            .unwrap();
+        assert!(written.lock().unwrap().is_empty());
+        assert_eq!(
+            session.held_response_header().map(|h| h.status),
+            Some(http::StatusCode::CREATED)
+        );
+
+        session
+            .write_response_tasks(vec![HttpTask::Body(None, true)])
+            .await
+            .unwrap();
+        assert!(written.lock().unwrap().starts_with(b"HTTP/1.1 201"));
     }
 
     #[tokio::test]
