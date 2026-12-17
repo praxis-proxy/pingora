@@ -637,7 +637,10 @@ impl HttpSession {
     /// Informational responses leave the stream and final response slot open,
     /// regardless of `end`. At most 16 informational responses and 64 KiB of
     /// decoded informational headers (including 32 bytes per field) may be
-    /// enqueued over a stream's lifetime. Exceeding either limit returns an error.
+    /// enqueued over a stream's lifetime. Exceeding either limit returns
+    /// [`ErrorType::H2InformationalResponseLimit`]. The proxy task dispatcher
+    /// skips optional informational responses with this outcome and continues
+    /// forwarding the final response. It still propagates failures for 100 Continue.
     pub fn write_response_header(
         &mut self,
         mut header: Box<ResponseHeader>,
@@ -708,12 +711,12 @@ impl HttpSession {
                 || total_bytes > MAX_INFORMATIONAL_HEADER_BYTES
             {
                 return Error::e_explain(
-                    ErrorType::WriteError,
+                    ErrorType::H2InformationalResponseLimit,
                     "h2 informational response count or header size limit exceeded",
                 );
             }
             self.send_response
-                .send_informational(Response::from_parts(header.as_owned_parts(), ()))
+                .send_informational(Response::from_parts((*header).into(), ()))
                 .or_err(
                     ErrorType::WriteError,
                     "while writing h2 informational response to downstream",
@@ -828,9 +831,17 @@ impl HttpSession {
         for task in tasks.into_iter() {
             end_stream = match task {
                 HttpTask::Header(header, end) => {
-                    self.write_response_header(header, end)
-                        .map_err(|e| e.into_down())?;
-                    end
+                    let optional_interim =
+                        header.status.is_informational() && header.status != StatusCode::CONTINUE;
+                    match self.write_response_header(header, end) {
+                        Err(e)
+                            if optional_interim
+                                && e.etype() == &ErrorType::H2InformationalResponseLimit => {}
+                        result => result.map_err(|e| e.into_down())?,
+                    }
+                    // Informational headers, including skipped ones, never
+                    // finish the stream even if their task carries end=true.
+                    self.ended
                 }
                 HttpTask::Body(data, end) => match data {
                     Some(d) => {
@@ -1885,6 +1896,138 @@ mod test {
         })
         .await
         .expect("stalled downstream budgets must not block");
+    }
+
+    #[tokio::test]
+    async fn test_informational_limit_still_relays_final_response() {
+        timeout(Duration::from_secs(5), async {
+            for size_limit in [false, true] {
+                let (client, server) = duplex(65536);
+                let client = tokio::spawn(async move {
+                    let (sender, connection) = h2::client::handshake(client).await.unwrap();
+                    let driver = tokio::spawn(connection);
+                    let mut sender = sender.ready().await.unwrap();
+                    let (response, _upload) = sender
+                        .send_request(
+                            Request::builder()
+                                .uri("https://example.com/")
+                                .body(())
+                                .unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                    let mut response = response.await.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert_eq!(response.body_mut().data().await.unwrap().unwrap(), "done");
+                    assert!(response.body_mut().data().await.is_none());
+                    driver.abort();
+                    let _ = driver.await;
+                });
+                let mut connection = handshake(Box::new(server), None).await.unwrap();
+                let Some(H2Accept::Session(mut session)) =
+                    HttpSession::from_h2_conn(&mut connection, Arc::new(Digest::default()))
+                        .await
+                        .unwrap()
+                else {
+                    panic!("expected request");
+                };
+                let mut hints = ResponseHeader::build(103, None).unwrap();
+                if size_limit {
+                    hints.insert_header("x-large", "a".repeat(4096)).unwrap();
+                }
+                // Fill the queue without driving the connection, just as for
+                // a stalled downstream. Exhaust either count or byte budget.
+                let mut accepted = 0;
+                loop {
+                    match session.write_response_header_ref(&hints, false) {
+                        Ok(()) => {
+                            accepted += 1;
+                            assert!(accepted <= MAX_INFORMATIONAL_RESPONSES);
+                        }
+                        Err(e) => {
+                            assert_eq!(e.etype(), &ErrorType::H2InformationalResponseLimit);
+                            break;
+                        }
+                    }
+                }
+                assert!(accepted > 0 && accepted <= MAX_INFORMATIONAL_RESPONSES);
+                let counts = (
+                    session.informational_responses,
+                    session.informational_header_bytes,
+                );
+                let mut session = crate::protocols::http::server::Session::new_http2(session);
+                // A required Continue must still report the limit to its caller.
+                let mut continue_header = ResponseHeader::build(100, None).unwrap();
+                if size_limit {
+                    continue_header
+                        .insert_header("x-large", "a".repeat(4096))
+                        .unwrap();
+                }
+                let e = session
+                    .response_duplex_vec(vec![HttpTask::Header(Box::new(continue_header), false)])
+                    .await
+                    .unwrap_err();
+                assert_eq!(e.etype(), &ErrorType::H2InformationalResponseLimit);
+                assert!(!session
+                    .response_duplex_vec(vec![
+                        HttpTask::Header(Box::new(hints.clone()), true),
+                        HttpTask::Header(Box::new(hints), true),
+                    ])
+                    .await
+                    .unwrap());
+                let crate::protocols::http::server::Session::H2(ref h2) = session else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    counts,
+                    (h2.informational_responses, h2.informational_header_bytes)
+                );
+                assert!(h2.response_written().is_none());
+                let driver =
+                    tokio::spawn(async move { while connection.accept().await.is_some() {} });
+                assert!(session
+                    .response_duplex_vec(vec![
+                        HttpTask::Header(
+                            Box::new(ResponseHeader::build(200, None).unwrap()),
+                            false
+                        ),
+                        HttpTask::Body(Some(Bytes::from_static(b"done")), true),
+                    ])
+                    .await
+                    .unwrap());
+                client.await.unwrap();
+                driver.abort();
+                let _ = driver.await;
+            }
+        })
+        .await
+        .expect("final response must survive optional interim exhaustion");
+    }
+
+    #[tokio::test]
+    async fn test_informational_write_moves_extensions() {
+        #[derive(Debug)]
+        struct CountClones(Arc<AtomicUsize>);
+        impl Clone for CountClones {
+            fn clone(&self) -> Self {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Self(self.0.clone())
+            }
+        }
+        timeout(Duration::from_secs(3), async {
+            let (mut session, _connection, _upload, client) = informational_test_session().await;
+            let clones = Arc::new(AtomicUsize::new(0));
+            let mut hints = ResponseHeader::build(103, None).unwrap();
+            hints.extensions_mut().insert(CountClones(clones.clone()));
+            session
+                .write_response_header(Box::new(hints), false)
+                .unwrap();
+            assert_eq!(clones.load(Ordering::Relaxed), 0);
+            client.abort();
+            let _ = client.await;
+        })
+        .await
+        .expect("informational write must complete");
     }
 
     #[tokio::test]

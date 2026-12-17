@@ -124,6 +124,8 @@ pub enum ErrorType {
     // IO error on established connections
     ReadError,
     WriteError,
+    /// The per-stream HTTP/2 informational header budget was exhausted.
+    H2InformationalResponseLimit,
     ReadTimedout,
     WriteTimedout,
     ConnectionClosed,
@@ -181,6 +183,7 @@ impl ErrorType {
             ErrorType::H2Downgrade => "H2Downgrade",
             ErrorType::ReadError => "ReadError",
             ErrorType::WriteError => "WriteError",
+            ErrorType::H2InformationalResponseLimit => "H2InformationalResponseLimit",
             ErrorType::ReadTimedout => "ReadTimedout",
             ErrorType::WriteTimedout => "WriteTimedout",
             ErrorType::ConnectionClosed => "ConnectionClosed",

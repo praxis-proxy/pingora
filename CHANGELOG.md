@@ -11,7 +11,8 @@ All notable changes to this project will be documented in this file.
   stream open and do not consume the final response slot.
 - Honor the informational-response ignore setting on HTTP/2, remove interim
   framing and connection-specific headers, and bound interim headers to 16
-  responses and 64 KiB per stream.
+  responses and 64 KiB per stream. Skip excess optional informational responses
+  in the proxy while continuing to relay the final response and body.
 - Construct the non-ASCII cache-control test fixture from wire bytes, compatible
   with http versions that reject non-ASCII string header conversions.
 
