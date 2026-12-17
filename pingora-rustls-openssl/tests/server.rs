@@ -52,6 +52,8 @@ pub fn start_server(
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
         let mut stream = listener.incoming().next().unwrap().unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
         let mut conn = rustls::ServerConnection::new(server_config).unwrap();
         let mut tls = rustls::Stream::new(&mut conn, &mut stream);
         let mut request = [0; REQUEST.len()];
