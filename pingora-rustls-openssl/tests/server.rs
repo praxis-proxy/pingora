@@ -1,5 +1,5 @@
 //! Util for creating test servers, adapted from https://github.com/rustls/rustls/blob/20de56876d8bc45224c351339337c61126c1c954/provider-example/examples/server.rs#L58
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use openssl::pkey::PKey;
@@ -46,25 +46,48 @@ pub fn start_server(
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
         let mut stream = listener.incoming().next().unwrap().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let mut acceptor = Acceptor::default();
 
-        acceptor.read_tls(&mut stream).unwrap();
-        if let Some(accepted) = acceptor.accept().unwrap() {
-            let mut conn = accepted.into_connection(server_config.clone()).unwrap();
-            let msg = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Connection: Closed\r\n",
-                "Content-Type: text/html\r\n",
-                "\r\n",
-                "<h1>Hello World!</h1>\r\n"
-            )
-            .as_bytes();
-
-            conn.writer().write_all(msg).unwrap();
-            conn.send_close_notify();
-            conn.write_tls(&mut stream).unwrap();
-            conn.complete_io(&mut stream).unwrap();
+        let accepted = loop {
+            assert_ne!(
+                acceptor.read_tls(&mut stream).unwrap(),
+                0,
+                "client closed before ClientHello"
+            );
+            if let Some(accepted) = acceptor.accept().unwrap() {
+                break accepted;
+            }
+        };
+        let mut conn = accepted.into_connection(server_config.clone()).unwrap();
+        let mut tls = rustls::Stream::new(&mut conn, &mut stream);
+        // Complete the handshake and consume the request before closing.
+        // Queuing close_notify during the handshake races with the client's
+        // first application write and can surface AlertReceived(CloseNotify).
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            assert!(request.len() < 8192, "fixture request headers too large");
+            let mut byte = [0];
+            tls.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
         }
+        let msg = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Connection: close\r\n",
+            "Content-Type: text/html\r\n",
+            "\r\n",
+            "<h1>Hello World!</h1>\r\n"
+        )
+        .as_bytes();
+
+        tls.write_all(msg).unwrap();
+        tls.conn.send_close_notify();
+        tls.flush().unwrap();
     });
     (port, ca_cert_der, handle)
 }
