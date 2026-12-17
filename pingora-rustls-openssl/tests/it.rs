@@ -62,6 +62,10 @@ fn test_with_provider(
     let server_name = "localhost".try_into().unwrap();
 
     let mut sock = TcpStream::connect(format!("localhost:{port}")).unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    sock.set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
 
     let mut conn = rustls::ClientConnection::new(Arc::new(config), server_name).unwrap();
     let mut tls = rustls::Stream::new(&mut conn, &mut sock);
@@ -77,14 +81,11 @@ fn test_with_provider(
     )
     .unwrap();
 
-    let ciphersuite = tls.conn.negotiated_cipher_suite().unwrap();
-
-    let mut exit_buffer: [u8; 1] = [0]; // Size 1 because "q" is a single byte command
-    exit_buffer[0] = b'q'; // Assign the ASCII value of "q" to the buffer
-
-    // Write the "q" command to the TLS connection stream
-    tls.write_all(&exit_buffer).unwrap();
-    ciphersuite.suite()
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(response.ends_with(b"<h1>Hello World!</h1>\r\n"));
+    tls.conn.negotiated_cipher_suite().unwrap().suite()
 }
 
 #[rstest]
@@ -306,11 +307,6 @@ fn test_to_internet(
 
     let ciphersuite = tls.conn.negotiated_cipher_suite().unwrap();
 
-    let mut exit_buffer: [u8; 1] = [0]; // Size 1 because "Q" is a single byte command
-    exit_buffer[0] = b'q'; // Assign the ASCII value of "Q" to the buffer
-
-    // Write the "Q" command to the TLS connection stream
-    tls.write_all(&exit_buffer).unwrap();
     assert_eq!(ciphersuite.suite(), expected);
 }
 
