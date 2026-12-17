@@ -686,6 +686,13 @@ where
     /// Arm this from `response_filter()` once the response's body mode is
     /// known; the flag takes effect for the same batch of tasks that is
     /// written after the filter returns.
+    ///
+    /// # Limitations
+    ///
+    /// The hold only applies to the proxied (upstream) response path. A
+    /// cache hit commits its response header through the raw session writer
+    /// before any body tasks run, so arming the hold there has no effect:
+    /// the header is sent immediately, exactly as if the hold were off.
     pub fn set_response_header_hold(&mut self, hold: bool) {
         self.response_header_hold = hold;
     }
@@ -703,18 +710,39 @@ where
     /// Apply the response-header hold to a batch of downstream tasks.
     ///
     /// Returns the tasks that should be written (or queued). With the hold
-    /// disarmed this is the input unchanged.
+    /// disarmed and nothing held this is the input unchanged; a header that
+    /// was held before the hold was disarmed is still processed so it cannot
+    /// strand body data without its head.
     fn apply_response_header_hold(&mut self, tasks: Vec<HttpTask>) -> Vec<HttpTask> {
-        if !self.response_header_hold {
+        if !self.response_header_hold && self.held_response_header.is_none() {
             return tasks;
         }
         let mut out = Vec::with_capacity(tasks.len() + 1);
         for task in tasks {
             match task {
-                HttpTask::Header(header, end) if !end && !header.status.is_informational() => {
+                // A 2xx to CONNECT switches an HTTP/1.x downstream to
+                // tunnel mode: every later task is raw tunnel data, so the
+                // head must commit immediately instead of being held.
+                HttpTask::Header(header, end)
+                    if self.downstream_session.is_connect_tunnel_resp(&header) =>
+                {
+                    self.held_response_header = None;
+                    out.push(HttpTask::Header(header, end));
+                }
+                HttpTask::Header(header, end)
+                    if self.response_header_hold && !end && !header.status.is_informational() =>
+                {
                     // Stash (replacing any stale header from an earlier
                     // attempt): not written until the body is safe to commit.
                     self.held_response_header = Some(header);
+                }
+                // Terminal and informational heads commit directly. Both
+                // downstream writers ignore a second final header, so a
+                // stale held head is dropped, never flushed first: the
+                // newer head wins.
+                HttpTask::Header(header, end) => {
+                    self.held_response_header = None;
+                    out.push(HttpTask::Header(header, end));
                 }
                 HttpTask::Body(data, end) => {
                     let has_data = data.as_ref().is_some_and(|d| !d.is_empty());
@@ -957,6 +985,12 @@ where
         self.downstream_response_task_filter(&mut task, &mut seen_upgraded)
             .await?;
         self.downstream_task_seen_upgraded = seen_upgraded;
+        if !self.response_header_hold && self.held_response_header.is_none() {
+            // Holding is off and nothing is held: queue the task directly
+            // without allocating a batch.
+            self.downstream_session.send_downstream_proxy_task(task);
+            return Ok(());
+        }
         let tasks = self.apply_response_header_hold(vec![task]);
         for task in tasks {
             self.downstream_session.send_downstream_proxy_task(task);
@@ -1533,6 +1567,11 @@ where
 
         while retries < self.max_retries {
             retries += 1;
+
+            // A held response header belongs to the previous upstream
+            // attempt: clear it so a bodyless terminal head from this
+            // attempt cannot flush the stale header first.
+            session.held_response_header = None;
 
             let (reuse, e) = self.proxy_to_upstream(&mut session, &mut ctx).await;
             server_reuse = reuse;
@@ -3254,6 +3293,108 @@ mod tests {
             .await
             .unwrap();
         assert!(written.lock().unwrap().starts_with(b"HTTP/1.1 201"));
+    }
+
+    #[tokio::test]
+    async fn response_header_hold_replaces_stash_with_terminal_header() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut session = new_plain_request_session(written.clone()).await;
+        session.set_response_header_hold(true);
+
+        session
+            .write_response_tasks(vec![HttpTask::Header(
+                Box::new(ok_response_header()),
+                false,
+            )])
+            .await
+            .unwrap();
+        assert!(written.lock().unwrap().is_empty());
+
+        // A terminal header replaces the held one instead of flushing it
+        // first: downstream writers ignore a second final header, so
+        // flushing the stale 200 would send the client the wrong status.
+        let mut terminal = ResponseHeader::build(403, Some(0)).unwrap();
+        terminal.insert_header("x-test", "terminal").unwrap();
+        let done = session
+            .write_response_tasks(vec![HttpTask::Header(Box::new(terminal), true)])
+            .await
+            .unwrap();
+        assert!(done);
+        let wire = written.lock().unwrap().clone();
+        assert!(
+            wire.starts_with(b"HTTP/1.1 403"),
+            "terminal header must win: {wire:?}"
+        );
+        assert!(
+            !wire.windows(3).any(|w| w == b"200"),
+            "stale held header must not flush: {wire:?}"
+        );
+        assert!(session.held_response_header().is_none());
+    }
+
+    #[tokio::test]
+    async fn response_header_hold_flushes_stash_when_disarmed_mid_stream() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut session = new_plain_request_session(written.clone()).await;
+        session.set_response_header_hold(true);
+
+        session
+            .write_response_tasks(vec![HttpTask::Header(
+                Box::new(ok_response_header()),
+                false,
+            )])
+            .await
+            .unwrap();
+        assert!(written.lock().unwrap().is_empty());
+
+        // Disarming mid-stream must not strand a pending header: the next
+        // body task flushes it before its data.
+        session.set_response_header_hold(false);
+        session
+            .write_response_tasks(vec![HttpTask::Body(Some(Bytes::from_static(b"hi")), true)])
+            .await
+            .unwrap();
+        let wire = written.lock().unwrap().clone();
+        assert!(wire.starts_with(b"HTTP/1.1 200"));
+        assert!(
+            wire.ends_with(b"hi"),
+            "body must follow the header: {wire:?}"
+        );
+        assert!(session.held_response_header().is_none());
+    }
+
+    #[tokio::test]
+    async fn response_header_hold_passes_connect_tunnel_resp_through() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut session = new_request_session(
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+            written.clone(),
+        )
+        .await;
+        session.set_response_header_hold(true);
+
+        // A 2xx CONNECT response switches the connection to tunnel mode:
+        // holding it would leave the client waiting for the handshake
+        // while the origin waits for tunnel data.
+        session
+            .write_response_tasks(vec![HttpTask::Header(
+                Box::new(ResponseHeader::build(200, None).unwrap()),
+                false,
+            )])
+            .await
+            .unwrap();
+        assert!(written.lock().unwrap().starts_with(b"HTTP/1.1 200"));
+        assert!(session.held_response_header().is_none());
+
+        // Tunnel bytes flow as upgraded body data, un-framed.
+        session
+            .write_response_tasks(vec![HttpTask::UpgradedBody(
+                Some(Bytes::from_static(b"tunnel")),
+                false,
+            )])
+            .await
+            .unwrap();
+        assert!(written.lock().unwrap().ends_with(b"tunnel"));
     }
 
     #[tokio::test]

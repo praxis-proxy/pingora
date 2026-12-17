@@ -688,11 +688,16 @@ where
             }
         }
 
-        self.write_response_header(Box::new(resp)).await?;
-
         if !body.is_empty() {
+            self.write_response_header(Box::new(resp)).await?;
             self.write_response_body(body, true).await?;
         } else {
+            // A bodyless error response is complete once its header is
+            // written: end the stream on the header itself instead of
+            // relying on finish_body(), which would close an HTTP/2
+            // stream with a trailing empty DATA frame.
+            self.write_response_header_with_end(Box::new(resp), true)
+                .await?;
             self.finish_body().await?;
         }
 

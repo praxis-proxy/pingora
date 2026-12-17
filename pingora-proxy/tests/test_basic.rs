@@ -872,6 +872,13 @@ async fn test_connect_proxying_disallowed_h2() {
     let (response, _body) = h2.send_request(request, true).unwrap();
     let (head, mut body) = response.await.unwrap().into_parts();
     assert_eq!(head.status.as_u16(), 405);
+    // The bodyless 405 must end the stream on its HEADERS frame itself.
+    // Asserting here (before reading any body data) fails the test if the
+    // writer relies on a trailing empty DATA frame to finish the stream.
+    assert!(
+        body.is_end_stream(),
+        "bodyless error response must end on HEADERS"
+    );
     while let Some(chunk) = body.data().await {
         assert!(chunk.unwrap().is_empty());
     }
