@@ -2177,6 +2177,41 @@ mod test_cache {
         assert!(cache_expired_epoch > cache_hit_epoch);
     }
 
+    /// A cache hit commits its response header through the raw session writer
+    /// before any body tasks run, so arming the response-header hold there is
+    /// documented to have no effect. The hit must be served intact.
+    #[tokio::test]
+    async fn test_response_header_hold_cache_hit_bypasses_hold() {
+        init();
+        let url = "http://127.0.0.1:6148/unique/test_hold_cache_hit_bypass/now";
+
+        // Prime the cache.
+        let res = reqwest::get(url).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let headers = res.headers();
+        let miss_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        assert_eq!(headers["x-cache-status"], "miss");
+        assert_eq!(res.text().await.unwrap(), "hello world");
+
+        // Hit the cache with the hold armed from cache_hit_filter. The hit
+        // header must bypass the hold: the response is delivered in full.
+        let res = reqwest::Client::new()
+            .get(url)
+            .header("x-hold-response-header", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let headers = res.headers();
+        let hit_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        assert_eq!(
+            headers["x-cache-status"], "hit",
+            "the request must be served from cache for the hold to be armed"
+        );
+        assert_eq!(hit_epoch, miss_epoch);
+        assert_eq!(res.text().await.unwrap(), "hello world");
+    }
+
     #[tokio::test]
     async fn test_deferred_cache_admission_fetches_from_upstream() {
         init();
