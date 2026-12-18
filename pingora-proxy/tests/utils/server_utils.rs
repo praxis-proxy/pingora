@@ -383,17 +383,36 @@ impl ProxyHttp for ExampleProxyHttp {
         &self,
         session: &mut Session,
         body: &mut Option<Bytes>,
-        end_of_stream: bool,
+        _end_of_stream: bool,
         _ctx: &mut Self::CTX,
     ) -> Result<Option<Duration>> {
-        // Test-only hook: reject the response once body data (or its end)
-        // arrives. Combined with `x-hold-response-header` this exercises
-        // replacing an entire held response with an error response.
+        let has_data = body.as_ref().is_some_and(|b| !b.is_empty());
+        if !has_data {
+            return Ok(None);
+        }
+        // In-band assertion for the hold e2e tests: with the hold armed and
+        // an origin that separates head and body, the first body data must
+        // find the response header still held. If nothing was stashed the
+        // test would pass without exercising the hold at all, so fail with
+        // a distinct status the tests can detect.
+        if session
+            .req_header()
+            .headers
+            .contains_key("x-hold-response-header")
+            && session.held_response_header().is_none()
+        {
+            return Err(Error::explain(
+                HTTPStatus(502),
+                "test: expected the response header to be held at body time",
+            ));
+        }
+        // Test-only hook: reject the response once body data arrives.
+        // Combined with `x-hold-response-header` this exercises replacing
+        // an entire held response with an error response.
         if session
             .req_header()
             .headers
             .contains_key("x-hold-reject-body")
-            && (body.is_some() || end_of_stream)
         {
             return Err(Error::explain(
                 HTTPStatus(500),
@@ -655,6 +674,9 @@ impl HandleMiss for FinishFailMissHandler {
 // #[allow(clippy::upper_case_acronyms)]
 pub struct CacheCTX {
     upstream_status: Option<u16>,
+    /// Whether this response is served from upstream with the response-header
+    /// hold armed, so the body filter must find a held header.
+    hold_expect_stash: bool,
 }
 
 pub struct ExampleProxyCache {}
@@ -676,6 +698,7 @@ impl ProxyHttp for ExampleProxyCache {
     fn new_ctx(&self) -> Self::CTX {
         CacheCTX {
             upstream_status: None,
+            hold_expect_stash: false,
         }
     }
 
@@ -684,6 +707,14 @@ impl ProxyHttp for ExampleProxyCache {
         session: &mut Session,
         _ctx: &mut Self::CTX,
     ) -> Result<()> {
+        let proxy_tasks_enabled = session
+            .req_header()
+            .headers
+            .get("x-proxy-tasks-enabled")
+            .is_some();
+        if proxy_tasks_enabled {
+            session.downstream_session.set_proxy_tasks_enabled(true);
+        }
         if session
             .req_header()
             .headers
@@ -1023,7 +1054,45 @@ impl ProxyHttp for ExampleProxyCache {
         if let Some(up_stat) = ctx.upstream_status {
             upstream_response.insert_header("x-upstream-status", up_stat.to_string())?;
         }
+        if session.cache.enabled()
+            && matches!(session.cache.phase(), CachePhase::Miss)
+            && session
+                .req_header()
+                .headers
+                .contains_key("x-hold-response-header")
+        {
+            // Serve this miss through the hold so tests can exercise the
+            // queued cancel-safe task path (send_downstream_proxy_task).
+            session.set_response_header_hold(true);
+            upstream_response.insert_header("x-hold-armed", "1")?;
+            ctx.hold_expect_stash = true;
+        }
         Ok(())
+    }
+
+    async fn response_body_filter(
+        &self,
+        session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<Option<Duration>>
+    where
+        Self::CTX: Send + Sync,
+    {
+        // In-band assertion for the queued-path hold test: with the hold
+        // armed on a cache miss and an origin that separates head and body,
+        // the first body data must find the response header still held.
+        if ctx.hold_expect_stash
+            && body.as_ref().is_some_and(|b| !b.is_empty())
+            && session.held_response_header().is_none()
+        {
+            return Err(Error::explain(
+                HTTPStatus(502),
+                "test: expected the response header to be held at body time",
+            ));
+        }
+        Ok(None)
     }
 
     async fn fail_to_proxy(
@@ -1319,6 +1388,45 @@ pub static TEST_SERVER: Lazy<Server> = Lazy::new(Server::start);
 #[cfg(feature = "s2n")]
 pub static TEST_PSK_TLS_SERVER: Lazy<PskTlsServer> = Lazy::new(PskTlsServer::start);
 use super::mock_origin::MOCK_ORIGIN;
+
+/// A minimal HTTP/1 origin that sends the response head immediately, waits
+/// `delay_ms`, then sends a fixed 13-byte body.
+///
+/// The response-header hold tests use it to keep the head and the body in
+/// separate upstream reads, so the header is genuinely held (and either
+/// stashed or already committed) alone, before any body data exists. An
+/// origin that sends head and body together would let the proxy filter both
+/// in one batch, and hold tests could pass without ever stashing a header.
+///
+/// The accept loop runs until the test process exits.
+pub async fn delayed_body_origin(delay_ms: u64) -> std::io::Result<std::net::SocketAddr> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 4096];
+                // Drain whatever request bytes arrived, then answer.
+                let _ = stream.read(&mut buf).await;
+                if stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 13\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let _ = stream.write_all(b"Hello World!\n").await;
+            });
+        }
+    });
+    Ok(addr)
+}
 
 pub async fn init_proxy() {
     tokio::task::spawn_blocking(|| {
