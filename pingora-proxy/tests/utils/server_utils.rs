@@ -341,6 +341,20 @@ impl ProxyHttp for ExampleProxyHttp {
             ctx.pre_consumed_body = Some(body.freeze());
         }
 
+        // Serve a bodyless response through the direct proxy-session writer
+        // `Session::write_response_header(.., true)`. Tests use this to cover
+        // that path on every downstream protocol.
+        if session
+            .req_header()
+            .headers
+            .contains_key("x-direct-header-response")
+        {
+            let mut resp = ResponseHeader::build(200, None)?;
+            resp.insert_header("x-direct-header", "1")?;
+            session.write_response_header(Box::new(resp), true).await?;
+            return Ok(true);
+        }
+
         Ok(false)
     }
 
@@ -350,7 +364,43 @@ impl ProxyHttp for ExampleProxyHttp {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
-        response_filter_common(session, upstream_response, ctx)
+        response_filter_common(session, upstream_response, ctx)?;
+        if session
+            .req_header()
+            .headers
+            .contains_key("x-hold-response-header")
+        {
+            // Arm the downstream response-header hold. The marker header
+            // lets tests assert that the response they read is the one
+            // that passed through the (possibly held) head.
+            session.set_response_header_hold(true);
+            upstream_response.insert_header("x-hold-armed", "1")?;
+        }
+        Ok(())
+    }
+
+    async fn response_body_filter(
+        &self,
+        session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        _ctx: &mut Self::CTX,
+    ) -> Result<Option<Duration>> {
+        // Test-only hook: reject the response once body data (or its end)
+        // arrives. Combined with `x-hold-response-header` this exercises
+        // replacing an entire held response with an error response.
+        if session
+            .req_header()
+            .headers
+            .contains_key("x-hold-reject-body")
+            && (body.is_some() || end_of_stream)
+        {
+            return Err(Error::explain(
+                HTTPStatus(500),
+                "test: reject held response body",
+            ));
+        }
+        Ok(None)
     }
 
     async fn request_body_filter(
@@ -782,6 +832,14 @@ impl ProxyHttp for ExampleProxyCache {
         is_fresh: bool,
         _ctx: &mut Self::CTX,
     ) -> Result<Option<ForcedFreshness>> {
+        // Test-only hook: arm the downstream response-header hold during a
+        // cache hit. The hold is documented to have no effect on this path
+        // (the header commits before any body tasks run); tests assert the
+        // cached response is still delivered intact.
+        if session.get_header_bytes("x-hold-response-header") != b"" {
+            session.set_response_header_hold(true);
+        }
+
         // allow test header to control force expiry/miss
         if session.get_header_bytes("x-force-miss") != b"" {
             return Ok(Some(ForcedFreshness::ForceMiss));
