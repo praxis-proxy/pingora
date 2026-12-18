@@ -14,7 +14,7 @@
 
 mod utils;
 
-use utils::server_utils::{init, init_proxy};
+use utils::server_utils::{delayed_body_origin, init, init_proxy};
 use utils::websocket::{WS_ECHO, WS_ECHO_RAW};
 
 use bytes::Bytes;
@@ -2210,6 +2210,41 @@ mod test_cache {
         );
         assert_eq!(hit_epoch, miss_epoch);
         assert_eq!(res.text().await.unwrap(), "hello world");
+    }
+
+    /// Serve a cache miss through the cancel-safe queued task path
+    /// (`Session::send_downstream_proxy_task`) with the response-header hold
+    /// armed. The origin separates head and body in time so the header is
+    /// genuinely held (and flushed before the first body chunk); an in-band
+    /// check in the body filter fails the request with 502 if no header was
+    /// ever held.
+    #[tokio::test]
+    async fn test_response_header_hold_released_via_queued_tasks_on_cache_miss() {
+        init();
+        let origin_addr = delayed_body_origin(300).await.unwrap();
+        let url = "http://127.0.0.1:6148/unique/test_hold_queued_cache_miss/now";
+
+        let res = reqwest::Client::new()
+            .get(url)
+            .header("x-port", origin_addr.port().to_string())
+            .header("x-proxy-tasks-enabled", "1")
+            .header("x-hold-response-header", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let headers = res.headers();
+        assert_eq!(
+            headers["x-cache-status"], "miss",
+            "the request must be served from the upstream cache miss for the \
+             queued send_downstream_proxy_task path to be exercised"
+        );
+        assert_eq!(
+            headers["x-hold-armed"], "1",
+            "response must be the one the hold was armed for"
+        );
+        assert_eq!(headers[reqwest::header::CONTENT_LENGTH], "13");
+        assert_eq!(res.text().await.unwrap(), "Hello World!\n");
     }
 
     #[tokio::test]
