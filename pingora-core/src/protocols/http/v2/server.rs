@@ -689,11 +689,9 @@ impl HttpSession {
                 "try to send body before header is sent",
             ));
         };
-        let data_len = data.len();
-        super::write_body(writer, data, end, self.write_timeout)
+        super::write_body_counted(writer, data, end, self.write_timeout, &mut self.body_sent)
             .await
             .map_err(|e| e.into_down())?;
-        self.body_sent += data_len;
         self.ended = self.ended || end;
         Ok(())
     }
@@ -925,7 +923,8 @@ impl HttpSession {
         }
     }
 
-    /// Return how many response body bytes (application, not wire) already sent downstream
+    /// Return the response payload bytes accepted by the HTTP/2 writer, including
+    /// any prefix accepted before an error, timeout, or cancellation.
     pub fn body_bytes_sent(&self) -> usize {
         self.body_sent
     }
