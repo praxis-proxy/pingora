@@ -53,6 +53,10 @@ impl ReusableHttpStream {
 }
 
 /// HTTP server session object for both HTTP/1.x and HTTP/2
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keeping the HTTP/1 session inline avoids allocating it for every HTTP/1 request"
+)]
 pub enum Session<CS = ()>
 where
     CS: SessionCustom,
