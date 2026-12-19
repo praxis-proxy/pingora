@@ -796,7 +796,12 @@ mod tests {
 
     #[test]
     fn test_non_ascii() {
-        let resp = build_response(CACHE_CONTROL, "püblic=💖, max-age=\"💯\"");
+        let value = HeaderValue::from_bytes("püblic=💖, max-age=\"💯\"".as_bytes()).unwrap();
+        let (resp, _) = response::Builder::new()
+            .header(CACHE_CONTROL, value)
+            .body(())
+            .unwrap()
+            .into_parts();
         let cc = CacheControl::from_resp_headers(&resp).unwrap();
 
         // Not considered valid registered directive keys / values
