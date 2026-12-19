@@ -29,22 +29,37 @@ async fn reset_after_first_window_preserves_progress() -> TestResult {
             .write_response_body(Bytes::from_static(initial), false)
             .await?;
         let data = body.data().await.ok_or("missing initial response body")??;
-        assert_eq!(data, initial.as_slice());
+        assert_eq!(
+            data,
+            initial.as_slice(),
+            "peer should receive the initial window"
+        );
         body.flow_control().release_capacity(data.len())?;
-        assert_eq!(session.body_bytes_sent(), initial.len());
+        assert_eq!(
+            session.body_bytes_sent(),
+            initial.len(),
+            "completed write should count the initial window"
+        );
 
         let write = session.write_response_body(BODY, true);
         let reset = async {
             let data = body.data().await.ok_or("missing response body")??;
-            assert_eq!(data, PREFIX);
+            assert_eq!(data, PREFIX, "peer should receive the prefix before reset");
             request.send_reset(h2::Reason::CANCEL);
             Ok::<_, Box<dyn std::error::Error>>(())
         };
 
         let (result, reset) = tokio::join!(write, reset);
         reset?;
-        assert!(matches!(result, Err(err) if err.etype() == &ErrorType::H2Error));
-        assert_eq!(session.body_bytes_sent(), initial.len() + PREFIX.len());
+        assert!(
+            matches!(result, Err(err) if err.etype() == &ErrorType::H2Error),
+            "peer reset should fail the pending write with an HTTP/2 error"
+        );
+        assert_eq!(
+            session.body_bytes_sent(),
+            initial.len() + PREFIX.len(),
+            "reset should retain both the completed write and the accepted prefix"
+        );
         Ok(())
     })
     .await
@@ -56,9 +71,9 @@ async fn cancelling_a_pending_write_preserves_progress() -> TestResult {
         tokio::select! {
             result = session.write_response_body(BODY, true) =>
                 return Err(format!("write finished before cancellation: {result:?}").into()),
-            data = body.data() => assert_eq!(data.ok_or("missing response body")??, PREFIX),
+            data = body.data() => assert_eq!(data.ok_or("missing response body")??, PREFIX, "peer should receive the prefix before cancellation"),
         }
-        assert_eq!(session.body_bytes_sent(), PREFIX.len());
+        assert_eq!(session.body_bytes_sent(), PREFIX.len(), "cancellation should retain the accepted prefix");
         Ok(())
     })
     .await
@@ -70,9 +85,16 @@ async fn cancelling_before_any_capacity_counts_zero() -> TestResult {
         {
             let write = session.write_response_body(BODY, true);
             tokio::pin!(write);
-            assert!(futures::poll!(write).is_pending());
+            assert!(
+                futures::poll!(write).is_pending(),
+                "write should remain pending without capacity"
+            );
         }
-        assert_eq!(session.body_bytes_sent(), 0);
+        assert_eq!(
+            session.body_bytes_sent(),
+            0,
+            "cancellation without capacity should count no bytes"
+        );
         Ok(())
     })
     .await
@@ -92,8 +114,12 @@ async fn completed_write_counts_each_window_once() -> TestResult {
         };
         let (result, received) = tokio::join!(session.write_response_body(BODY, true), receive);
         result?;
-        assert_eq!(received?, BODY);
-        assert_eq!(session.body_bytes_sent(), BODY.len());
+        assert_eq!(received?, BODY, "peer should receive the complete response");
+        assert_eq!(
+            session.body_bytes_sent(),
+            BODY.len(),
+            "completed write should count each window exactly once"
+        );
         Ok(())
     })
     .await
