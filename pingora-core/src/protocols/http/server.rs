@@ -232,6 +232,33 @@ where
         }
     }
 
+    /// Write the response header to client, forwarding the end-of-stream
+    /// decision to protocols that frame it in the header block (HTTP/2,
+    /// custom sessions).
+    ///
+    /// HTTP/1 derives completion from framing headers and connection state,
+    /// so the flag is ignored there. Use this when no body chunk follows: a
+    /// body-less response on HTTP/2 must carry `END_STREAM` on its `HEADERS`
+    /// frame, or the client sees a response that never completes.
+    pub async fn write_response_header_with_end(
+        &mut self,
+        resp: Box<ResponseHeader>,
+        end_of_stream: bool,
+    ) -> Result<()> {
+        match self {
+            Self::H1(s) => {
+                s.write_response_header(resp).await?;
+                Ok(())
+            }
+            Self::H2(s) => s.write_response_header(resp, end_of_stream),
+            Self::Subrequest(s) => {
+                s.write_response_header(resp).await?;
+                Ok(())
+            }
+            Self::Custom(s) => s.write_response_header(resp, end_of_stream).await,
+        }
+    }
+
     /// Similar to `write_response_header()`, this fn will clone the `resp` internally
     pub async fn write_response_header_ref(&mut self, resp: &ResponseHeader) -> Result<()> {
         match self {
@@ -661,11 +688,16 @@ where
             }
         }
 
-        self.write_response_header(Box::new(resp)).await?;
-
         if !body.is_empty() {
+            self.write_response_header(Box::new(resp)).await?;
             self.write_response_body(body, true).await?;
         } else {
+            // A bodyless error response is complete once its header is
+            // written: end the stream on the header itself instead of
+            // relying on finish_body(), which would close an HTTP/2
+            // stream with a trailing empty DATA frame.
+            self.write_response_header_with_end(Box::new(resp), true)
+                .await?;
             self.finish_body().await?;
         }
 

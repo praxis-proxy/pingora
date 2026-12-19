@@ -14,7 +14,7 @@
 
 mod utils;
 
-use utils::server_utils::{init, init_proxy};
+use utils::server_utils::{delayed_body_origin, init, init_proxy};
 use utils::websocket::{WS_ECHO, WS_ECHO_RAW};
 
 use bytes::Bytes;
@@ -2175,6 +2175,76 @@ mod test_cache {
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         assert!(cache_expired_epoch > cache_hit_epoch);
+    }
+
+    /// A cache hit commits its response header through the raw session writer
+    /// before any body tasks run, so arming the response-header hold there is
+    /// documented to have no effect. The hit must be served intact.
+    #[tokio::test]
+    async fn test_response_header_hold_cache_hit_bypasses_hold() {
+        init();
+        let url = "http://127.0.0.1:6148/unique/test_hold_cache_hit_bypass/now";
+
+        // Prime the cache.
+        let res = reqwest::get(url).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let headers = res.headers();
+        let miss_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        assert_eq!(headers["x-cache-status"], "miss");
+        assert_eq!(res.text().await.unwrap(), "hello world");
+
+        // Hit the cache with the hold armed from cache_hit_filter. The hit
+        // header must bypass the hold: the response is delivered in full.
+        let res = reqwest::Client::new()
+            .get(url)
+            .header("x-hold-response-header", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let headers = res.headers();
+        let hit_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        assert_eq!(
+            headers["x-cache-status"], "hit",
+            "the request must be served from cache for the hold to be armed"
+        );
+        assert_eq!(hit_epoch, miss_epoch);
+        assert_eq!(res.text().await.unwrap(), "hello world");
+    }
+
+    /// Serve a cache miss through the cancel-safe queued task path
+    /// (`Session::send_downstream_proxy_task`) with the response-header hold
+    /// armed. The origin separates head and body in time so the header is
+    /// genuinely held (and flushed before the first body chunk); an in-band
+    /// check in the body filter fails the request with 502 if no header was
+    /// ever held.
+    #[tokio::test]
+    async fn test_response_header_hold_released_via_queued_tasks_on_cache_miss() {
+        init();
+        let origin_addr = delayed_body_origin(300).await.unwrap();
+        let url = "http://127.0.0.1:6148/unique/test_hold_queued_cache_miss/now";
+
+        let res = reqwest::Client::new()
+            .get(url)
+            .header("x-port", origin_addr.port().to_string())
+            .header("x-proxy-tasks-enabled", "1")
+            .header("x-hold-response-header", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let headers = res.headers();
+        assert_eq!(
+            headers["x-cache-status"], "miss",
+            "the request must be served from the upstream cache miss for the \
+             queued send_downstream_proxy_task path to be exercised"
+        );
+        assert_eq!(
+            headers["x-hold-armed"], "1",
+            "response must be the one the hold was armed for"
+        );
+        assert_eq!(headers[reqwest::header::CONTENT_LENGTH], "13");
+        assert_eq!(res.text().await.unwrap(), "Hello World!\n");
     }
 
     #[tokio::test]

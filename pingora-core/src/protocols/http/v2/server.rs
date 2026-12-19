@@ -2059,6 +2059,53 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_bodyless_error_response_ends_on_headers() {
+        let (client, server) = duplex(65536);
+
+        let client = tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+
+            let mut h2 = h2.ready().await.unwrap();
+            let request = Request::builder()
+                .method(Method::CONNECT)
+                .uri("http://www.example.com:443/")
+                .body(())
+                .unwrap();
+            let (response, _request_body) = h2.send_request(request, true).unwrap();
+
+            let (head, body) = response.await.unwrap().into_parts();
+            assert_eq!(head.status, StatusCode::METHOD_NOT_ALLOWED);
+            // The response has no body: the stream must end on the HEADERS
+            // frame itself, not on a trailing empty DATA frame.
+            assert!(
+                body.is_end_stream(),
+                "bodyless error response must end on HEADERS"
+            );
+        });
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+
+        while let Some(accepted) = HttpSession::from_h2_conn(&mut connection, digest.clone())
+            .await
+            .unwrap()
+        {
+            let H2Accept::Session(http) = accepted else {
+                continue;
+            };
+            crate::protocols::http::server::Session::<()>::H2(http)
+                .respond_error(405)
+                .await
+                .unwrap();
+        }
+
+        client.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn test_req_header_no_eos_empty_data_with_eos() {
         let (client, server) = duplex(65536);
 
