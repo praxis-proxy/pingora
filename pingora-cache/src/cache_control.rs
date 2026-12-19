@@ -694,7 +694,10 @@ mod tests {
 
     fn build_response(cc_key: HeaderName, cc_value: &str) -> response::Parts {
         let (parts, _) = response::Builder::new()
-            .header(cc_key, cc_value)
+            .header(
+                cc_key,
+                HeaderValue::from_bytes(cc_value.as_bytes()).unwrap(),
+            )
             .body(())
             .unwrap()
             .into_parts();
