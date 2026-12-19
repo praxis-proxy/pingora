@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         # nightly, msrv, and latest stable
-        toolchain: [nightly, 1.88.0, 1.97.1]
+        toolchain: [nightly, 1.88.0, 1.100.1]
     runs-on: ubuntu-24.04
     # Only run on "pull_request" event for external PRs. This is to avoid
     # duplicate builds for PRs created from internal branches.
@@ -88,20 +88,20 @@ jobs:
 
       # pingora-core's default features leave TLS out, so the steps above never build the rustls backend.
       - name: Run cargo test (rustls)
-        if: matrix.toolchain == '1.97.1'
+        if: matrix.toolchain == '1.100.1'
         run: cargo test --verbose -p quixotic-plecostomus-core --features rustls --lib --tests
 
       - name: Run cargo clippy
         run: |
-          [[ ${{ matrix.toolchain }} != 1.97.1 ]] || cargo clippy --all-targets --all -- --allow=unknown-lints --deny=warnings
+          [[ ${{ matrix.toolchain }} != 1.100.1 ]] || cargo clippy --all-targets --all -- --allow=unknown-lints --deny=warnings
 
       - name: Run cargo audit
         run: |
-          [[ ${{ matrix.toolchain }} != 1.97.1 ]] || (cargo install --locked cargo-audit && cargo generate-lockfile --ignore-rust-version && cargo audit)
+          [[ ${{ matrix.toolchain }} != 1.100.1 ]] || (cargo install --locked cargo-audit && cargo generate-lockfile --ignore-rust-version && cargo audit)
 
       - name: Run cargo machete
         run: |
-          [[ ${{ matrix.toolchain }} != 1.97.1 ]] || (cargo install cargo-machete --version 0.7.0 && cargo machete)
+          [[ ${{ matrix.toolchain }} != 1.100.1 ]] || (cargo install cargo-machete --version 0.7.0 && cargo machete)
 
   # The vendored rustls provider exists to reach the RHEL OpenSSL FIPS module,
   # so it is built and tested on UBI 9 with Red Hat's toolchain against the
