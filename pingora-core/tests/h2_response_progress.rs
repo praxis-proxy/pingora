@@ -24,6 +24,15 @@ const PREFIX: &[u8] = b"0123456";
 #[tokio::test]
 async fn reset_after_first_window_preserves_progress() -> TestResult {
     with_response(PREFIX.len(), async |mut session, mut body, mut request| {
+        let initial = b"before!";
+        session
+            .write_response_body(Bytes::from_static(initial), false)
+            .await?;
+        let data = body.data().await.ok_or("missing initial response body")??;
+        assert_eq!(data, initial.as_slice());
+        body.flow_control().release_capacity(data.len())?;
+        assert_eq!(session.body_bytes_sent(), initial.len());
+
         let write = session.write_response_body(BODY, true);
         let reset = async {
             let data = body.data().await.ok_or("missing response body")??;
@@ -35,7 +44,7 @@ async fn reset_after_first_window_preserves_progress() -> TestResult {
         let (result, reset) = tokio::join!(write, reset);
         reset?;
         assert!(matches!(result, Err(err) if err.etype() == &ErrorType::H2Error));
-        assert_eq!(session.body_bytes_sent(), PREFIX.len());
+        assert_eq!(session.body_bytes_sent(), initial.len() + PREFIX.len());
         Ok(())
     })
     .await
