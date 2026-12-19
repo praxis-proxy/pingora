@@ -1,13 +1,32 @@
 //! Util for creating test servers, adapted from https://github.com/rustls/rustls/blob/20de56876d8bc45224c351339337c61126c1c954/provider-example/examples/server.rs#L58
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use openssl::pkey::PKey;
 use rcgen::SignatureAlgorithm;
-use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::server::Acceptor;
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
+/// HTTP request sent by the loopback client.
+pub(crate) const REQUEST: &[u8] = concat!(
+    "GET / HTTP/1.1\r\n",
+    "Host: localhost\r\n",
+    "Connection: close\r\n",
+    "Accept-Encoding: identity\r\n",
+    "\r\n"
+)
+.as_bytes();
+
+/// HTTP response sent after receiving the request.
+pub(crate) const RESPONSE: &[u8] = concat!(
+    "HTTP/1.1 200 OK\r\n",
+    "Connection: Closed\r\n",
+    "Content-Type: text/html\r\n",
+    "\r\n",
+    "<h1>Hello World!</h1>\r\n"
+)
+.as_bytes();
 
 /// Algorithm to use for the server keypair. Required to workaround
 /// https://github.com/openssl/openssl/issues/10468 and rcgen::SignatureAlgorithm not
@@ -45,26 +64,17 @@ pub fn start_server(
     let listener = std::net::TcpListener::bind("[::]:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
-        let mut stream = listener.incoming().next().unwrap().unwrap();
-        let mut acceptor = Acceptor::default();
+        let (stream, _) = listener.accept().unwrap();
+        let conn = ServerConnection::new(server_config).unwrap();
+        let mut tls = StreamOwned::new(conn, stream);
 
-        acceptor.read_tls(&mut stream).unwrap();
-        if let Some(accepted) = acceptor.accept().unwrap() {
-            let mut conn = accepted.into_connection(server_config.clone()).unwrap();
-            let msg = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Connection: Closed\r\n",
-                "Content-Type: text/html\r\n",
-                "\r\n",
-                "<h1>Hello World!</h1>\r\n"
-            )
-            .as_bytes();
+        let mut request = [0; REQUEST.len()];
+        tls.read_exact(&mut request).unwrap();
+        assert_eq!(request.as_slice(), REQUEST);
 
-            conn.writer().write_all(msg).unwrap();
-            conn.send_close_notify();
-            conn.write_tls(&mut stream).unwrap();
-            conn.complete_io(&mut stream).unwrap();
-        }
+        tls.write_all(RESPONSE).unwrap();
+        tls.conn.send_close_notify();
+        tls.flush().unwrap();
     });
     (port, ca_cert_der, handle)
 }

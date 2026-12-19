@@ -65,26 +65,14 @@ fn test_with_provider(
 
     let mut conn = rustls::ClientConnection::new(Arc::new(config), server_name).unwrap();
     let mut tls = rustls::Stream::new(&mut conn, &mut sock);
-    tls.write_all(
-        concat!(
-            "GET / HTTP/1.1\r\n",
-            "Host: localhost\r\n",
-            "Connection: close\r\n",
-            "Accept-Encoding: identity\r\n",
-            "\r\n"
-        )
-        .as_bytes(),
-    )
-    .unwrap();
+    tls.write_all(server::REQUEST).unwrap();
+    tls.flush().unwrap();
 
-    let ciphersuite = tls.conn.negotiated_cipher_suite().unwrap();
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).unwrap();
+    assert_eq!(response, server::RESPONSE);
 
-    let mut exit_buffer: [u8; 1] = [0]; // Size 1 because "q" is a single byte command
-    exit_buffer[0] = b'q'; // Assign the ASCII value of "q" to the buffer
-
-    // Write the "q" command to the TLS connection stream
-    tls.write_all(&exit_buffer).unwrap();
-    ciphersuite.suite()
+    tls.conn.negotiated_cipher_suite().unwrap().suite()
 }
 
 #[rstest]

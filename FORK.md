@@ -263,7 +263,7 @@ upstream releases.
    TLS backends must be tested separately; do not enable
    all TLS features together.
 4. Commit the preparation on `main` with a signed,
-   signed-off release commit. With Cargo 1.97.1 (the
+   signed-off release commit. With Cargo 1.100.1 (the
    pinned stable CI version), verify all release archives
    from the clean commit without uploading:
 
