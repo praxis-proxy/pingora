@@ -251,7 +251,26 @@ impl ResponseCompressionCtx {
         }
     }
 
-    /// Feed the request header into this ctx.
+    /// Read the request's content coding preferences. A zero weight excludes a
+    /// coding. Higher weights come first, with request order breaking ties.
+    ///
+    /// ```
+    /// use pingora_core::protocols::http::compression::ResponseCompressionCtx;
+    /// use pingora_http::{RequestHeader, ResponseHeader};
+    ///
+    /// # fn main() -> pingora_error::Result<()> {
+    /// let mut ctx = ResponseCompressionCtx::new(3, false, false);
+    /// let mut req = RequestHeader::build("GET", b"/", None)?;
+    /// req.insert_header("accept-encoding", "gzip;q=0, br;q=0.5")?;
+    /// ctx.request_filter(&req);
+    ///
+    /// let mut resp = ResponseHeader::build(200, None)?;
+    /// resp.insert_header("content-type", "text/plain")?;
+    /// ctx.response_header_filter(&mut resp, false);
+    /// assert!(resp.headers.get("content-encoding").is_some_and(|value| value == "br"));
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn request_filter(&mut self, req: &RequestHeader) {
         // Recorded even while disabled: the ctx can be enabled later, before the
         // response header arrives, and must still leave a CONNECT tunnel alone.
@@ -264,10 +283,7 @@ impl ResponseCompressionCtx {
         match &mut self.0 {
             CtxInner::HeaderPhase {
                 accept_encoding, ..
-            } => parse_accept_encoding(
-                req.headers.get(http::header::ACCEPT_ENCODING),
-                accept_encoding,
-            ),
+            } => parse_accept_encoding(&req.headers, accept_encoding),
             CtxInner::BodyPhase(_) => panic!("Wrong phase: BodyPhase"),
         }
     }
@@ -297,6 +313,7 @@ impl ResponseCompressionCtx {
             CtxInner::HeaderPhase {
                 decompress_enable,
                 accept_encoding,
+                encoding_levels: levels,
                 connect_req,
                 ..
             } => {
@@ -308,7 +325,7 @@ impl ResponseCompressionCtx {
                 if is_connect_tunnel(*connect_req, resp) {
                     return false;
                 }
-                match decide_action(resp, accept_encoding) {
+                match decide_action(resp, accept_encoding, levels) {
                     Action::Decompress(algorithm) => {
                         // mirrors `algorithm.decompressor(decompress_enable[idx]).is_some()`
                         // in the response header filter, without building the decompressor
@@ -368,7 +385,7 @@ impl ResponseCompressionCtx {
                     add_vary_header(resp, &http::header::ACCEPT_ENCODING);
                 }
 
-                let action = decide_action(resp, accept_encoding);
+                let action = decide_action(resp, accept_encoding, levels);
                 debug!("compression action: {action:?}");
                 let (encoder, preserve_etag) = match action {
                     Action::Noop => (None, false),
@@ -601,38 +618,78 @@ enum Action {
     Decompress(Algorithm),
 }
 
-// parse Accept-Encoding header and put it to the list
-fn parse_accept_encoding(accept_encoding: Option<&http::HeaderValue>, list: &mut Vec<Algorithm>) {
-    // https://www.rfc-editor.org/rfc/rfc9110#name-accept-encoding
-    if let Some(ac) = accept_encoding {
-        // fast path
-        if ac.as_bytes() == b"gzip" {
-            list.push(Algorithm::Gzip);
-            return;
+/// Collect acceptable codings in descending quality order, preserving ties.
+fn parse_accept_encoding(headers: &http::HeaderMap, list: &mut Vec<Algorithm>) {
+    list.clear();
+    let mut weights = [0; Algorithm::COUNT];
+    let codings = headers
+        .get_all(http::header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|field| field.to_str().ok())
+        .flat_map(|field| field.split(','))
+        .filter_map(weighted_coding);
+
+    for (algorithm, weight) in codings {
+        let Some(slot) = weights.get_mut(algorithm.index()) else {
+            continue;
+        };
+        // An explicit exclusion wins even if another field line repeats the coding.
+        if !list.contains(&algorithm) {
+            list.push(algorithm);
+        } else if *slot == 0 || (weight != 0 && weight <= *slot) {
+            continue;
         }
-        // properly parse AC header
-        match sfv::Parser::parse_list(ac.as_bytes()) {
-            Ok(parsed) => {
-                for item in parsed {
-                    if let sfv::ListEntry::Item(i) = item {
-                        if let Some(s) = i.bare_item.as_token() {
-                            // TODO: support q value
-                            let algorithm = Algorithm::from(s);
-                            // ignore algorithms that we don't understand ignore
-                            if algorithm != Algorithm::Other {
-                                list.push(Algorithm::from(s));
-                            }
-                        }
-                    }
-                }
+        *slot = weight;
+    }
+
+    let quality = |algorithm: &Algorithm| weights.get(algorithm.index()).copied().unwrap_or(0);
+    list.retain(|algorithm| quality(algorithm) != 0);
+    list.sort_by_key(|algorithm| std::cmp::Reverse(quality(algorithm)));
+}
+
+/// Parse a known content coding and its optional weight in thousandths.
+fn weighted_coding(member: &str) -> Option<(Algorithm, u16)> {
+    if member == "gzip" {
+        return Some((Algorithm::Gzip, 1000));
+    }
+
+    let member = member.trim_ascii();
+    let (name, weight) = match member.split_once(';') {
+        Some((name, parameter)) => (
+            name.trim_ascii_end(),
+            parse_weight(parameter.trim_ascii_start())?,
+        ),
+        None => (member, 1000),
+    };
+    let algorithm = Algorithm::from(name);
+    (!matches!(algorithm, Algorithm::Any | Algorithm::Other)).then_some((algorithm, weight))
+}
+
+/// Parse a [quality value] without rounding malformed or out-of-range weights.
+///
+/// [quality value]: https://datatracker.ietf.org/doc/html/rfc9110#section-12.4.2
+fn parse_weight(parameter: &str) -> Option<u16> {
+    let (name, value) = parameter.split_once('=')?;
+    if !name.eq_ignore_ascii_case("q") {
+        return None;
+    }
+
+    match value {
+        "1" | "1." | "1.0" | "1.00" | "1.000" => Some(1000),
+        "0" | "0." => Some(0),
+        _ => {
+            let digits = value.strip_prefix("0.")?;
+            let scale = match digits.len() {
+                1 => 100,
+                2 => 10,
+                3 => 1,
+                _ => return None,
+            };
+            if !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+                return None;
             }
-            Err(e) => {
-                warn!("Failed to parse accept-encoding {ac:?}, {e}")
-            }
+            digits.parse::<u16>().ok()?.checked_mul(scale)
         }
-    } else {
-        // "If no Accept-Encoding header, any content coding is acceptable"
-        // keep the list empty
     }
 }
 
@@ -640,30 +697,89 @@ fn parse_accept_encoding(accept_encoding: Option<&http::HeaderValue>, list: &mut
 fn test_accept_encoding_req_header() {
     let mut header = RequestHeader::build("GET", b"/", None).unwrap();
     let mut ac_list = Vec::new();
-    parse_accept_encoding(
-        header.headers.get(http::header::ACCEPT_ENCODING),
-        &mut ac_list,
-    );
+    parse_accept_encoding(&header.headers, &mut ac_list);
     assert!(ac_list.is_empty());
 
     let mut ac_list = Vec::new();
     header.insert_header("accept-encoding", "gzip").unwrap();
-    parse_accept_encoding(
-        header.headers.get(http::header::ACCEPT_ENCODING),
-        &mut ac_list,
-    );
+    parse_accept_encoding(&header.headers, &mut ac_list);
     assert_eq!(ac_list[0], Algorithm::Gzip);
 
     let mut ac_list = Vec::new();
     header
         .insert_header("accept-encoding", "what, br, gzip")
         .unwrap();
-    parse_accept_encoding(
-        header.headers.get(http::header::ACCEPT_ENCODING),
-        &mut ac_list,
-    );
+    parse_accept_encoding(&header.headers, &mut ac_list);
     assert_eq!(ac_list[0], Algorithm::Brotli);
     assert_eq!(ac_list[1], Algorithm::Gzip);
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9110 Section 12.5.3
+// ---------------------------------------------------------------------------
+
+/// [RFC 9110 Section 12.5.3] prefers the highest nonzero weight.
+///
+/// [RFC 9110 Section 12.5.3]: https://datatracker.ietf.org/doc/html/rfc9110#section-12.5.3
+#[test]
+fn accept_encoding_respects_quality_values() -> Result<()> {
+    use Algorithm::{Brotli, Gzip, Zstd};
+
+    for (value, expected) in [
+        ("gzip;q=0", &[][..]),
+        ("*;q=1, gzip;q=0", &[]),
+        ("br;q=0, gzip;q=0.5", &[Gzip]),
+        ("br;q=0.2, gzip;q=0.5, br;q=0.9", &[Brotli, Gzip]),
+        ("gzip;q=0.0, br", &[Brotli]),
+        ("GZip \t; Q=0.000, *;q=1, br;q=0.001", &[Brotli]),
+        ("br;q=0., gzip, zstd;q=0.7", &[Gzip, Zstd]),
+        ("gzip;q=0.01, br;q=0.1, zstd;q=0.099", &[Brotli, Zstd, Gzip]),
+        ("br;q=1.000, gzip, zstd;q=1", &[Brotli, Gzip, Zstd]),
+        ("gzip;q=0, gzip, br, br;q=0", &[]),
+        ("gzip;q=1.1, br;q=0.0001, zstd;q=bad", &[]),
+    ] {
+        let mut req = RequestHeader::build("GET", b"/", None)?;
+        req.insert_header("accept-encoding", value)?;
+        let mut list = Vec::new();
+        parse_accept_encoding(&req.headers, &mut list);
+        assert_eq!(list, expected, "Accept-Encoding {value:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_accept_encoding_fields_share_priorities_and_exclusions() -> Result<()> {
+    let mut req = RequestHeader::build("GET", b"/", None)?;
+    req.append_header("accept-encoding", "gzip, zstd;q=0.1")?;
+    req.append_header("accept-encoding", "br;q=0.7, gzip;q=0")?;
+    let mut list = Vec::new();
+    parse_accept_encoding(&req.headers, &mut list);
+    assert_eq!(list, [Algorithm::Brotli, Algorithm::Zstd]);
+    Ok(())
+}
+
+#[test]
+fn rejected_coding_is_decompressed_when_enabled() {
+    let mut ctx = ctx_for_test(0, true, Some("gzip;q=0, br"));
+    let mut resp = resp_for_test(200, Some("gzip"));
+    assert!(ctx.will_decompress(&resp));
+    ctx.response_header_filter(&mut resp, false);
+    assert!(!resp.headers.contains_key(http::header::CONTENT_ENCODING));
+}
+
+#[test]
+fn chooses_an_enabled_coding_with_positive_weight() {
+    let mut ctx = ctx_for_test(0, true, Some("br, dcb, gzip;q=0.5, zstd;q=0"));
+    ctx.adjust_algorithm_level(Algorithm::Gzip, 3);
+    ctx.adjust_algorithm_level(Algorithm::Zstd, 3);
+    let mut resp = resp_for_test(200, None);
+    ctx.response_header_filter(&mut resp, false);
+    assert_eq!(
+        resp.headers
+            .get(http::header::CONTENT_ENCODING)
+            .map(http::HeaderValue::as_bytes),
+        Some(b"gzip".as_slice())
+    );
 }
 
 // test whether the response depends on Accept-Encoding header
@@ -714,7 +830,11 @@ fn is_connect_tunnel(connect_req: bool, resp: &ResponseHeader) -> bool {
     connect_req && resp.status.is_success()
 }
 
-fn decide_action(resp: &ResponseHeader, accept_encoding: &[Algorithm]) -> Action {
+fn decide_action(
+    resp: &ResponseHeader,
+    accept_encoding: &[Algorithm],
+    levels: &[u32; Algorithm::COUNT],
+) -> Action {
     use http::header::CONTENT_ENCODING;
 
     let content_encoding = if let Some(ce) = resp.headers.get(CONTENT_ENCODING) {
@@ -742,15 +862,19 @@ fn decide_action(resp: &ResponseHeader, accept_encoding: &[Algorithm]) -> Action
             // TODO: we could also transcode it to a preferred encoding, e.g. br->gzip
             Action::Decompress(ce)
         }
-    } else if accept_encoding.is_empty() // both CE and AE are empty
-        || !compressible(resp) // the type is not compressible
-        || accept_encoding[0] == Algorithm::Any
-    {
+    } else if accept_encoding.is_empty() || !compressible(resp) {
         Action::Noop
     } else {
-        // try to compress with the first AC
-        // TODO: support to configure preferred encoding
-        Action::Compress(accept_encoding[0])
+        accept_encoding
+            .iter()
+            .copied()
+            .find(|algorithm| match algorithm {
+                Algorithm::Gzip | Algorithm::Brotli | Algorithm::Zstd | Algorithm::Dcz => levels
+                    .get(algorithm.index())
+                    .is_some_and(|level| *level != 0),
+                Algorithm::Any | Algorithm::Dcb | Algorithm::Other => false,
+            })
+            .map_or(Action::Noop, Action::Compress)
     }
 }
 
@@ -758,6 +882,10 @@ fn decide_action(resp: &ResponseHeader, accept_encoding: &[Algorithm]) -> Action
 fn test_decide_action() {
     use Action::*;
     use Algorithm::*;
+
+    let decide_action = |resp: &ResponseHeader, accepted: &[Algorithm]| {
+        decide_action(resp, accepted, &[1; Algorithm::COUNT])
+    };
 
     let header = ResponseHeader::build(200, None).unwrap();
     // no compression asked, no compression needed
