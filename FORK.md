@@ -86,13 +86,21 @@ certificates for individual upstream clusters.
 **Files:** `pingora-core/src/utils/tls/rustls.rs`,
 `pingora-core/src/utils/tls/s2n.rs`
 
-### 3. Downstream body forwarding fix
+### 3. Downstream request body handling
 
 Triggers initial body send when the downstream
 connection has already consumed data, fixing a proxy
 body forwarding edge case.
 
-**Files:** `pingora-proxy/src/proxy_custom.rs`,
+On HTTP/2, `ServerSession::set_read_timeout()` limits
+how long each stream waits for the next request body
+chunk. A stalled upload returns `ReadTimedout` while
+other streams continue. The timeout is disabled by
+default.
+
+**Files:** `pingora-core/src/protocols/http/server.rs`,
+`pingora-core/src/protocols/http/v2/server.rs`,
+`pingora-proxy/src/proxy_custom.rs`,
 `pingora-proxy/src/proxy_h1.rs`,
 `pingora-proxy/src/proxy_h2.rs`
 
