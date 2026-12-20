@@ -54,6 +54,10 @@ const BODY_BUF_LIMIT: usize = 1024 * 64;
 const MAX_INFORMATIONAL_RESPONSES: usize = 16;
 const MAX_INFORMATIONAL_HEADER_BYTES: usize = 64 * 1024;
 
+/// Per-stream informational header budget exhaustion, without extending ErrorType.
+pub const H2_INFORMATIONAL_RESPONSE_LIMIT: ErrorType =
+    ErrorType::new("H2InformationalResponseLimit");
+
 type H2Connection<S> = server::Connection<S, Bytes>;
 
 pub use h2::server::Builder as H2Options;
@@ -630,6 +634,15 @@ impl HttpSession {
         self.ignore_info_resp = ignore;
     }
 
+    fn expects_continue(&self) -> bool {
+        self.request_header
+            .headers
+            .get_all(header::EXPECT)
+            .iter()
+            .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+            .any(|value| value.trim_ascii().eq_ignore_ascii_case(b"100-continue"))
+    }
+
     /// Write the response header to the client.
     /// # the `end` flag
     /// For a final response, `end` marks the end of this session.
@@ -638,7 +651,7 @@ impl HttpSession {
     /// regardless of `end`. At most 16 informational responses and 64 KiB of
     /// decoded informational headers (including 32 bytes per field) may be
     /// enqueued over a stream's lifetime. Exceeding either limit returns
-    /// [`ErrorType::H2InformationalResponseLimit`]. The proxy task dispatcher
+    /// [`H2_INFORMATIONAL_RESPONSE_LIMIT`]. The proxy task dispatcher
     /// skips optional informational responses with this outcome and continues
     /// forwarding the final response. It still propagates failures for 100 Continue.
     pub fn write_response_header(
@@ -663,11 +676,7 @@ impl HttpSession {
         }
 
         if header.status.is_informational() {
-            let expect_continue = self
-                .request_header
-                .headers
-                .get(header::EXPECT)
-                .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+            let expect_continue = self.expects_continue();
             if self.ignore_info_resp && !(header.status == StatusCode::CONTINUE && expect_continue)
             {
                 return Ok(());
@@ -711,7 +720,7 @@ impl HttpSession {
                 || total_bytes > MAX_INFORMATIONAL_HEADER_BYTES
             {
                 return Error::e_explain(
-                    ErrorType::H2InformationalResponseLimit,
+                    H2_INFORMATIONAL_RESPONSE_LIMIT,
                     "h2 informational response count or header size limit exceeded",
                 );
             }
@@ -829,12 +838,12 @@ impl HttpSession {
         for task in tasks.into_iter() {
             end_stream = match task {
                 HttpTask::Header(header, end) => {
-                    let optional_interim =
-                        header.status.is_informational() && header.status != StatusCode::CONTINUE;
+                    let optional_interim = header.status.is_informational()
+                        && !(header.status == StatusCode::CONTINUE && self.expects_continue());
                     match self.write_response_header(header, end) {
                         Err(e)
                             if optional_interim
-                                && e.etype() == &ErrorType::H2InformationalResponseLimit => {}
+                                && e.etype() == &H2_INFORMATIONAL_RESPONSE_LIMIT => {}
                         result => result.map_err(|e| e.into_down())?,
                     }
                     // Informational headers, including skipped ones, never
@@ -1900,20 +1909,20 @@ mod test {
     #[tokio::test]
     async fn test_informational_limit_still_relays_final_response() {
         timeout(Duration::from_secs(5), async {
-            for size_limit in [false, true] {
+            for (size_limit, expect_continue) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
                 let (client, server) = duplex(65536);
                 let client = tokio::spawn(async move {
                     let (sender, connection) = h2::client::handshake(client).await.unwrap();
                     let driver = tokio::spawn(connection);
                     let mut sender = sender.ready().await.unwrap();
+                    let mut request = Request::builder().uri("https://example.com/");
+                    if expect_continue {
+                        request = request.header(header::EXPECT, "100-continue");
+                    }
                     let (response, _upload) = sender
-                        .send_request(
-                            Request::builder()
-                                .uri("https://example.com/")
-                                .body(())
-                                .unwrap(),
-                            true,
-                        )
+                        .send_request(request.body(()).unwrap(), true)
                         .unwrap();
                     let mut response = response.await.unwrap();
                     assert_eq!(response.status(), StatusCode::OK);
@@ -1944,7 +1953,7 @@ mod test {
                             assert!(accepted <= MAX_INFORMATIONAL_RESPONSES);
                         }
                         Err(e) => {
-                            assert_eq!(e.etype(), &ErrorType::H2InformationalResponseLimit);
+                            assert_eq!(e.etype(), &H2_INFORMATIONAL_RESPONSE_LIMIT);
                             break;
                         }
                     }
@@ -1962,18 +1971,31 @@ mod test {
                         .insert_header("x-large", "a".repeat(4096))
                         .unwrap();
                 }
-                let e = session
-                    .response_duplex_vec(vec![HttpTask::Header(Box::new(continue_header), false)])
-                    .await
-                    .unwrap_err();
-                assert_eq!(e.etype(), &ErrorType::H2InformationalResponseLimit);
-                assert!(!session
-                    .response_duplex_vec(vec![
-                        HttpTask::Header(Box::new(hints.clone()), true),
-                        HttpTask::Header(Box::new(hints), true),
-                    ])
-                    .await
-                    .unwrap());
+                let mut tasks = Vec::new();
+                if expect_continue {
+                    let e = session
+                        .response_duplex_vec(vec![HttpTask::Header(
+                            Box::new(continue_header),
+                            false,
+                        )])
+                        .await
+                        .unwrap_err();
+                    assert_eq!(e.etype(), &H2_INFORMATIONAL_RESPONSE_LIMIT);
+                } else {
+                    // An upstream-added expectation does not make Continue
+                    // mandatory for the downstream request. Skip it in the
+                    // same batch that carries final headers and body.
+                    tasks.push(HttpTask::Header(Box::new(continue_header), true));
+                }
+                tasks.push(HttpTask::Header(Box::new(hints.clone()), true));
+                tasks.push(HttpTask::Header(Box::new(hints), true));
+                let driver =
+                    tokio::spawn(async move { while connection.accept().await.is_some() {} });
+                tasks.extend([
+                    HttpTask::Header(Box::new(ResponseHeader::build(200, None).unwrap()), false),
+                    HttpTask::Body(Some(Bytes::from_static(b"done")), true),
+                ]);
+                assert!(session.response_duplex_vec(tasks).await.unwrap());
                 let crate::protocols::http::server::Session::H2(ref h2) = session else {
                     unreachable!()
                 };
@@ -1981,19 +2003,6 @@ mod test {
                     counts,
                     (h2.informational_responses, h2.informational_header_bytes)
                 );
-                assert!(h2.response_written().is_none());
-                let driver =
-                    tokio::spawn(async move { while connection.accept().await.is_some() {} });
-                assert!(session
-                    .response_duplex_vec(vec![
-                        HttpTask::Header(
-                            Box::new(ResponseHeader::build(200, None).unwrap()),
-                            false
-                        ),
-                        HttpTask::Body(Some(Bytes::from_static(b"done")), true),
-                    ])
-                    .await
-                    .unwrap());
                 client.await.unwrap();
                 driver.abort();
                 let _ = driver.await;
@@ -2001,6 +2010,123 @@ mod test {
         })
         .await
         .expect("final response must survive optional interim exhaustion");
+    }
+
+    #[tokio::test]
+    async fn test_informational_byte_budget_boundary_after_flush() {
+        timeout(Duration::from_secs(5), async {
+            for extra in [0, 1] {
+                let (client, server) = duplex(65536);
+                let (first_tx, first_rx) = oneshot::channel();
+                let client = tokio::spawn(async move {
+                    let (sender, connection) = h2::client::Builder::new()
+                        .max_header_list_size(128 * 1024)
+                        .handshake::<_, Bytes>(client)
+                        .await
+                        .unwrap();
+                    let driver = tokio::spawn(connection);
+                    let mut sender = sender.ready().await.unwrap();
+                    let (mut response, _) = sender
+                        .send_request(
+                            Request::builder()
+                                .uri("https://example.com/")
+                                .body(())
+                                .unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                    let first = std::future::poll_fn(|cx| response.poll_informational(cx))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(first.status().as_u16(), 103);
+                    let bytes = 42
+                        + first
+                            .headers()
+                            .iter()
+                            .map(|(name, value)| 32 + name.as_str().len() + value.as_bytes().len())
+                            .sum::<usize>();
+                    first_tx.send(bytes).unwrap();
+                    let second = std::future::poll_fn(|cx| response.poll_informational(cx)).await;
+                    if extra == 0 {
+                        assert_eq!(second.unwrap().unwrap().status().as_u16(), 103);
+                    } else {
+                        assert!(second.is_none());
+                    }
+                    let mut final_response = response.await.unwrap();
+                    assert_eq!(final_response.status(), StatusCode::OK);
+                    assert!(final_response.body_mut().data().await.is_none());
+                    driver.abort();
+                    let _ = driver.await;
+                });
+                let mut connection = handshake(Box::new(server), None).await.unwrap();
+                let Some(H2Accept::Session(mut session)) =
+                    HttpSession::from_h2_conn(&mut connection, Arc::new(Digest::default()))
+                        .await
+                        .unwrap()
+                else {
+                    panic!("expected request")
+                };
+                let driver =
+                    tokio::spawn(async move { while connection.accept().await.is_some() {} });
+                let mut first = ResponseHeader::build(103, None).unwrap();
+                first.insert_header("x-pad", "a".repeat(128)).unwrap();
+                session
+                    .write_response_header(Box::new(first), false)
+                    .unwrap();
+                // Receipt proves that these headers have flushed, but their
+                // decoded size (including :status) must remain in the budget.
+                let first_bytes = first_rx.await.unwrap();
+                assert_eq!(session.informational_header_bytes, first_bytes);
+                let mut second = ResponseHeader::build(103, None).unwrap();
+                second
+                    .insert_header(header::DATE, get_cached_date())
+                    .unwrap();
+                // :status = 42; x-pad field overhead = 32 + 5.
+                let base_bytes = 42
+                    + 37
+                    + second
+                        .headers
+                        .iter()
+                        .map(|(name, value)| 32 + name.as_str().len() + value.as_bytes().len())
+                        .sum::<usize>();
+                second
+                    .insert_header(
+                        "x-pad",
+                        "b".repeat(
+                            MAX_INFORMATIONAL_HEADER_BYTES - first_bytes - base_bytes + extra,
+                        ),
+                    )
+                    .unwrap();
+                let result = session.write_response_header(Box::new(second), false);
+                if extra == 0 {
+                    result.unwrap();
+                    assert_eq!(
+                        session.informational_header_bytes,
+                        MAX_INFORMATIONAL_HEADER_BYTES
+                    );
+                    assert_eq!(session.informational_responses, 2);
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().etype(),
+                        &H2_INFORMATIONAL_RESPONSE_LIMIT
+                    );
+                    assert_eq!(session.informational_header_bytes, first_bytes);
+                    assert_eq!(session.informational_responses, 1);
+                }
+                session
+                    .write_response_header(
+                        Box::new(ResponseHeader::build(200, None).unwrap()),
+                        true,
+                    )
+                    .unwrap();
+                client.await.unwrap();
+                driver.abort();
+                let _ = driver.await;
+            }
+        })
+        .await
+        .expect("flushed header boundary exchange must complete");
     }
 
     #[tokio::test]
@@ -2067,27 +2193,37 @@ mod test {
     #[tokio::test]
     async fn test_informational_headers_before_waiting_upload() {
         for ignore in [false, true] {
-            timeout(
-                Duration::from_secs(5),
-                informational_headers_before_waiting_upload(ignore),
-            )
-            .await
-            .expect("informational upload exchange must complete");
+            for expectations in [
+                vec!["100-continue"],
+                vec!["100-continue, 100-continue"],
+                vec!["other", " \t100-CoNtInUe \t"],
+            ] {
+                timeout(
+                    Duration::from_secs(5),
+                    informational_headers_before_waiting_upload(ignore, expectations),
+                )
+                .await
+                .expect("informational upload exchange must complete");
+            }
         }
     }
 
-    async fn informational_headers_before_waiting_upload(ignore: bool) {
+    async fn informational_headers_before_waiting_upload(
+        ignore: bool,
+        expectations: Vec<&'static str>,
+    ) {
         let (client, server) = duplex(65536);
         let client_task = tokio::spawn(async move {
             let (sender, connection) = h2::client::handshake(client).await.unwrap();
             let driver = tokio::spawn(connection);
             let mut sender = sender.ready().await.unwrap();
-            let request = Request::builder()
+            let mut request = Request::builder()
                 .method(Method::POST)
-                .uri("https://example.com/upload")
-                .header(header::EXPECT, "100-continue")
-                .body(())
-                .unwrap();
+                .uri("https://example.com/upload");
+            for value in expectations {
+                request = request.header(header::EXPECT, value);
+            }
+            let request = request.body(()).unwrap();
             let (mut response, mut upload) = sender.send_request(request, false).unwrap();
             let expected: &[u16] = if ignore { &[100] } else { &[103, 100] };
             for &status in expected {
