@@ -34,7 +34,7 @@ use crate::services::Service as ServiceTrait;
 
 use async_trait::async_trait;
 use log::{debug, error, info};
-use pingora_error::{Error, Result};
+use pingora_error::{Error, ErrorType, OkOrErr as _, Result};
 use pingora_runtime::current_handle;
 use pingora_timeout::timeout;
 use std::fs::Permissions;
@@ -313,34 +313,69 @@ where
 
         stack.cleanup();
     }
-}
 
-#[async_trait]
-impl<A, DS> ServiceTrait for Service<A, DS>
-where
-    A: ServerApp<DS> + Send + Sync + 'static,
-    DS: CustomServerSession,
-{
-    async fn start_service(
+    /// Start this service and call `ready` once all endpoints are listening and
+    /// their accept tasks have been spawned. On Unix, `fds` can supply inherited
+    /// sockets during a graceful upgrade.
+    ///
+    /// The callback runs inline and should return promptly. This future then
+    /// waits for the accept tasks to stop and application cleanup to finish.
+    ///
+    /// If a caller uses [`ServiceReadyNotifier`], keep it outside the callback
+    /// until startup succeeds or the caller handles the error. Dropping the
+    /// notifier also releases dependent services.
+    ///
+    /// # Errors
+    ///
+    /// Returns a startup error without calling `ready` if any listener fails to
+    /// start, no endpoints are configured, or `listeners_per_fd` is zero.
+    ///
+    /// A startup failure is terminal. Shut down the server and discard the
+    /// Unix `fds` table, which can contain descriptors closed during a partial
+    /// startup. Starting the same service again returns an error.
+    ///
+    /// [`ServiceReadyNotifier`]: crate::services::ServiceReadyNotifier
+    pub async fn start_service_with_ready<Ready: FnOnce() + Send>(
         &mut self,
         #[cfg(unix)] fds: Option<ListenFds>,
         shutdown: ShutdownWatch,
         listeners_per_fd: usize,
-    ) {
-        let runtime = current_handle();
+        ready: Ready,
+    ) -> Result<()> {
+        let app_logic = self
+            .app_logic
+            .take()
+            .or_err(ErrorType::InternalError, "service already started")?;
+        if listeners_per_fd == 0 {
+            return Error::e_explain(ErrorType::BindError, "no accept tasks per listener");
+        }
+
         let endpoints = self
             .listeners
             .build(
                 #[cfg(unix)]
                 fds,
             )
-            .await
-            .expect("Failed to build listeners");
+            .await?;
+        if endpoints.is_empty() {
+            return Error::e_explain(ErrorType::BindError, "no listening endpoints");
+        }
 
-        let app_logic = self
-            .app_logic
-            .take()
-            .expect("can only start_service() once");
+        self.serve(app_logic, endpoints, shutdown, listeners_per_fd, ready)
+            .await;
+        Ok(())
+    }
+
+    /// Run the accept tasks for a fully built set of endpoints until shutdown.
+    async fn serve<Ready: FnOnce() + Send>(
+        &mut self,
+        app_logic: A,
+        endpoints: Vec<TransportStack>,
+        shutdown: ShutdownWatch,
+        listeners_per_fd: usize,
+        ready: Ready,
+    ) {
+        let runtime = current_handle();
         let app_logic = Arc::new(app_logic);
 
         let mut handlers = Vec::new();
@@ -359,9 +394,40 @@ where
             }
         });
 
+        ready();
         futures::future::join_all(handlers).await;
         self.listeners.cleanup();
         app_logic.cleanup().await;
+    }
+}
+
+#[async_trait]
+impl<A, DS> ServiceTrait for Service<A, DS>
+where
+    A: ServerApp<DS> + Send + Sync + 'static,
+    DS: CustomServerSession,
+{
+    async fn start_service(
+        &mut self,
+        #[cfg(unix)] fds: Option<ListenFds>,
+        shutdown: ShutdownWatch,
+        listeners_per_fd: usize,
+    ) {
+        let endpoints = self
+            .listeners
+            .build(
+                #[cfg(unix)]
+                fds,
+            )
+            .await
+            .expect("Failed to build listeners");
+
+        let app_logic = self
+            .app_logic
+            .take()
+            .expect("can only start_service() once");
+        self.serve(app_logic, endpoints, shutdown, listeners_per_fd, || {})
+            .await;
     }
 
     fn name(&self) -> &str {
@@ -424,6 +490,45 @@ mod tests {
     use super::*;
     use pingora_error::ErrorType::TLSHandshakeFailure;
     use std::io;
+    use std::net::TcpListener;
+    use tokio::sync::watch;
+
+    #[tokio::test(start_paused = true)]
+    async fn later_bind_failure_returns_an_error_without_signaling_ready() -> io::Result<()> {
+        let occupied = TcpListener::bind("127.0.0.1:0")?;
+        let mut service = Service::new("group".to_owned(), CloseConnection);
+        service.add_tcp("127.0.0.1:0");
+        service.add_tcp(&occupied.local_addr()?.to_string());
+
+        assert_startup_error(&mut service, 1, ErrorType::BindError).await;
+        assert_startup_error(&mut service, 1, ErrorType::InternalError).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_accept_tasks_is_a_startup_error() {
+        for (listeners, tasks) in [(Listeners::new(), 1), (Listeners::tcp("127.0.0.1:0"), 0)] {
+            let mut service =
+                Service::with_listeners("empty".to_owned(), listeners, CloseConnection);
+            assert_startup_error(&mut service, tasks, ErrorType::BindError).await;
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "Failed to build listeners")]
+    async fn trait_startup_still_panics_on_a_listener_error() {
+        let mut service = Service::new("invalid".to_owned(), CloseConnection);
+        service.add_tcp("127.0.0.1:bad-port");
+        let (_stop, shutdown) = watch::channel(false);
+        service
+            .start_service(
+                #[cfg(unix)]
+                None,
+                shutdown,
+                1,
+            )
+            .await;
+    }
 
     /// A handshake error shaped the way the rustls accept path builds one.
     fn handshake_error(kind: ErrorKind) -> Box<Error> {
@@ -470,5 +575,50 @@ mod tests {
 
         let not_io = Error::because(TLSHandshakeFailure, "TLS accept() failed", std::fmt::Error);
         assert!(!handshake_was_abandoned(&not_io), "{not_io}");
+    }
+
+    // ---------------------------------------------------------------------------
+    // Test Utilities
+    // ---------------------------------------------------------------------------
+
+    /// Drop any connections accepted by a test listener.
+    struct CloseConnection;
+
+    #[async_trait]
+    impl ServerApp for CloseConnection {
+        async fn process_new(
+            self: &Arc<Self>,
+            _session: Stream,
+            _shutdown: &ShutdownWatch,
+        ) -> Option<Stream> {
+            None
+        }
+    }
+
+    /// Check that startup fails before a readiness notification.
+    async fn assert_startup_error(
+        service: &mut Service<CloseConnection>,
+        tasks: usize,
+        expected: ErrorType,
+    ) {
+        let (stop, shutdown) = watch::channel(false);
+        let mut ready = false;
+        let result = service
+            .start_service_with_ready(
+                #[cfg(unix)]
+                None,
+                shutdown,
+                tasks,
+                || {
+                    ready = true;
+                    stop.send_replace(true);
+                },
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(err) if err.etype() == &expected),
+            "expected {expected:?} during startup, got {result:?}"
+        );
+        assert!(!ready, "a failed listener group cannot be ready");
     }
 }

@@ -59,7 +59,7 @@ retaining the configured grace period as a deadline.
 ## Changes From Upstream
 
 The fork is based on upstream `main` at 4487f7b
-(0.9.0 plus the five commits above) with ten
+(0.9.0 plus the five commits above) with eleven
 functional changes:
 
 ### 1. Custom rustls `ServerConfig` support
@@ -218,6 +218,18 @@ by Peteskiis.
 
 **Files:** `pingora-core/src/protocols/http/v2/mod.rs`,
 `pingora-core/src/protocols/http/v2/server.rs`
+
+### 11. Listener readiness
+
+`listening::Service::start_service_with_ready()` calls
+the application's callback once every endpoint is
+listening and all accept tasks have been spawned.
+This includes sockets inherited on a graceful upgrade.
+If any endpoint fails to start, the caller receives
+the error without a readiness signal. The existing
+`Service::start_service()` entry point is unchanged.
+
+**Files:** `pingora-core/src/services/listening.rs`
 
 The fork also carries dependency-hygiene changes:
 dropping the unmaintained `derivative` crate,
