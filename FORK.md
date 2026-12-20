@@ -59,7 +59,7 @@ retaining the configured grace period as a deadline.
 ## Changes From Upstream
 
 The fork is based on upstream `main` at 4487f7b
-(0.9.0 plus the five commits above) with nine
+(0.9.0 plus the five commits above) with ten
 functional changes:
 
 ### 1. Custom rustls `ServerConfig` support
@@ -207,6 +207,18 @@ existing fixed grace-period behavior is preserved.
 `pingora-core/src/services/mod.rs`,
 `pingora-core/src/services/listening.rs`
 
+### 10. Partial HTTP/2 response writes
+
+`body_bytes_sent()` counts each response DATA payload
+accepted by the HTTP/2 writer. If a reset, timeout,
+or cancellation interrupts a write, the counter
+retains the accepted prefix. This backports the
+HTTP/2 part of [cloudflare/pingora#1184][pr1184]
+by Peteskiis.
+
+**Files:** `pingora-core/src/protocols/http/v2/mod.rs`,
+`pingora-core/src/protocols/http/v2/server.rs`
+
 The fork also carries dependency-hygiene changes:
 dropping the unmaintained `derivative` crate,
 replacing the archived `serde_yaml` with `yaml_serde`,
@@ -309,3 +321,4 @@ first-class dependency with clear provenance.
 [rustls-openssl]: https://github.com/tofay/rustls-openssl
 [pr726]: https://github.com/cloudflare/pingora/pull/726
 [pr908]: https://github.com/cloudflare/pingora/pull/908
+[pr1184]: https://github.com/cloudflare/pingora/pull/1184

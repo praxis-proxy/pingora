@@ -25,11 +25,12 @@ use h2::SendStream;
 pub mod client;
 pub mod server;
 
+/// Return the length of the DATA payload accepted under the current window.
 async fn reserve_and_send(
     writer: &mut SendStream<Bytes>,
     remaining: &mut Bytes,
     end: bool,
-) -> Result<()> {
+) -> Result<usize> {
     // reserve remaining bytes then wait
     writer.reserve_capacity(remaining.len());
     let res = std::future::poll_fn(|cx| writer.poll_capacity(cx)).await;
@@ -37,13 +38,13 @@ async fn reserve_and_send(
     match res {
         None => Error::e_explain(H2Error, "cannot reserve capacity"),
         Some(ready) => {
-            let n = ready.or_err(H2Error, "while waiting for capacity")?;
-            let remaining_size = remaining.len();
-            let data_to_send = remaining.split_to(std::cmp::min(remaining_size, n));
+            let capacity = ready.or_err(H2Error, "while waiting for capacity")?;
+            let len = remaining.len().min(capacity);
+            let data_to_send = remaining.split_to(len);
             writer
                 .send_data(data_to_send, remaining.is_empty() && end)
                 .or_err(WriteError, "while writing h2 request body")?;
-            Ok(())
+            Ok(len)
         }
     }
 }
@@ -54,6 +55,17 @@ pub async fn write_body(
     data: Bytes,
     end: bool,
     write_timeout: Option<Duration>,
+) -> Result<()> {
+    write_body_counted(writer, data, end, write_timeout, &mut 0).await
+}
+
+/// Record each accepted payload before another capacity wait can interrupt the write.
+async fn write_body_counted(
+    writer: &mut SendStream<Bytes>,
+    data: Bytes,
+    end: bool,
+    write_timeout: Option<Duration>,
+    accepted: &mut usize,
 ) -> Result<()> {
     let mut remaining = data;
 
@@ -66,18 +78,19 @@ pub async fn write_body(
     }
 
     loop {
-        match write_timeout {
-            Some(t) => match timeout(t, reserve_and_send(writer, &mut remaining, end)).await {
+        let send = reserve_and_send(writer, &mut remaining, end);
+        let sent = match write_timeout {
+            Some(t) => match timeout(t, send).await {
                 Ok(res) => res?,
                 Err(_) => Error::e_explain(
                     WriteTimedout,
                     format!("while writing h2 request body, timeout: {t:?}"),
                 )?,
             },
-            None => {
-                reserve_and_send(writer, &mut remaining, end).await?;
-            }
-        }
+            None => send.await?,
+        };
+        *accepted = accepted.saturating_add(sent);
+
         if remaining.is_empty() {
             return Ok(());
         }
@@ -269,6 +282,7 @@ mod test {
                     .err()
                     .unwrap();
                 assert_eq!(err.etype(), &pingora_error::ErrorType::WriteTimedout);
+                assert_eq!(h2_stream.body_bytes_sent(), 1, "the first window was sent");
             }));
         }
 
