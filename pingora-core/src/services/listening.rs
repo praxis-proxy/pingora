@@ -320,6 +320,8 @@ where
     ///
     /// The callback runs inline and should return promptly. This future then
     /// waits for the accept tasks to stop and application cleanup to finish.
+    /// If the service observes shutdown during startup, it skips `ready` and
+    /// returns `Ok(())` after cleanup.
     ///
     /// If a caller uses [`ServiceReadyNotifier`], keep it outside the callback
     /// until startup succeeds or the caller handles the error. Dropping the
@@ -389,7 +391,13 @@ where
 
         let mut handlers = Vec::new();
 
-        endpoints.into_iter().for_each(|endpoint| {
+        // A bind retry can finish after shutdown. A closed watch also stops
+        // the accept loop, even if the last value was false.
+        let shutting_down = || shutdown.has_changed().is_err() || *shutdown.borrow();
+        for endpoint in endpoints {
+            if shutting_down() {
+                break;
+            }
             for _ in 0..listeners_per_fd {
                 let shutdown = shutdown.clone();
                 let my_app_logic = app_logic.clone();
@@ -401,9 +409,11 @@ where
 
                 handlers.push(jh);
             }
-        });
+        }
 
-        ready();
+        if !shutting_down() {
+            ready();
+        }
         futures::future::join_all(handlers).await;
         self.listeners.cleanup();
         app_logic.cleanup().await;

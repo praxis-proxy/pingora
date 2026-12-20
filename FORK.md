@@ -225,6 +225,8 @@ by Peteskiis.
 the application's callback once every endpoint is
 listening and all accept tasks have been spawned.
 This includes sockets inherited on a graceful upgrade.
+The service skips the callback if it observes
+shutdown during startup.
 A bind error returns to the caller without a
 readiness signal. TLS setup can still panic, including
 when Rustls or s2n cannot load a certificate or key.

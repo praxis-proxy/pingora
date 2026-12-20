@@ -75,6 +75,26 @@ async fn ready_waits_for_both_inherited_and_new_sockets() -> TestResult {
     .await?
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_bind_retry_skips_readiness() -> TestResult {
+    let occupied = TcpListener::bind("127.0.0.1:0")?;
+    let events = Events::default();
+    let mut service = Service::new("delayed".to_owned(), events.clone());
+    service.add_tcp(&occupied.local_addr()?.to_string());
+
+    let (stop, shutdown) = watch::channel(false);
+    let mut serving = pin!(service.start_service_with_ready(None, shutdown, 1, || {
+        panic!("a stopping service must not publish readiness");
+    }));
+    assert!(futures::poll!(serving.as_mut()).is_pending());
+    stop.send(true)?;
+    drop(occupied);
+
+    timeout(Duration::from_secs(10), serving).await??;
+    assert!(events.cleaned_up.notified().now_or_never().is_some());
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Test Utilities
 // ---------------------------------------------------------------------------
