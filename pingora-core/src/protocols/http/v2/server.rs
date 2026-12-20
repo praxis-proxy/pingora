@@ -532,8 +532,10 @@ impl HttpSession {
         let data = match self.read_timeout {
             Some(limit) => {
                 let start = self.read_started.get_or_insert_with(Instant::now);
-                let remaining = limit.saturating_sub(start.elapsed());
-                let result = tokio::time::timeout(remaining, read).await;
+                let result = match start.checked_add(limit) {
+                    Some(deadline) => tokio::time::timeout_at(deadline, read).await,
+                    None => Ok(read.await),
+                };
                 self.read_started = None;
                 result.map_err(|_| {
                     Error::explain(

@@ -3,6 +3,7 @@
 
 //! HTTP/2 downstream body timeouts through the public server session API.
 
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -108,6 +109,28 @@ async fn cancelled_forwarding_read_keeps_its_idle_budget() -> TestResult {
         assert!(
             matches!(result, Err(err) if err.etype() == &ErrorType::ReadTimedout),
             "resuming a pending read must not restart its timer"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_forwarding_read_completes_on_the_first_poll_after_resuming() -> TestResult {
+    with_connection(async |mut connection| {
+        let (mut session, _response, _upload) = connection.open().await?;
+        session.set_read_timeout(Some(IDLE));
+        let interrupted = timeout(IDLE / 2, session.read_body_or_idle(false)).await;
+        assert!(interrupted.is_err(), "forwarding interrupted the pending read");
+
+        // Resume between timer ticks, after the original deadline has passed.
+        sleep(IDLE).await;
+        tokio::time::advance(Duration::from_micros(500)).await;
+        let resumed = session.read_body_or_idle(false);
+        tokio::pin!(resumed);
+        assert!(
+            matches!(futures::poll!(resumed), Poll::Ready(Err(err)) if err.etype() == &ErrorType::ReadTimedout),
+            "an expired read must not wait for another timer tick"
         );
         Ok(())
     })
