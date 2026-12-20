@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::task::ready;
 use std::time::Duration;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::protocols::http::authority::{
     has_ambiguous_port_suffix, raw_target_authority, validate_request_authority_fields,
@@ -285,6 +286,11 @@ pub struct HttpSession {
     retry_buffer: Option<FixedBuffer>,
     // digest to record underlying connection info
     digest: Arc<Digest>,
+    /// Idle budget for a request body read on this stream.
+    read_timeout: Option<Duration>,
+    /// Start of a pending read. Forwarding can cancel and resume the read to
+    /// handle upstream events without restarting the idle budget.
+    read_started: Option<Instant>,
     /// The write timeout which will be applied to writing response body.
     /// The timeout is reset on every write. This is not a timeout on the overall duration of the
     /// response.
@@ -497,6 +503,8 @@ impl HttpSession {
             body_sent: 0,
             retry_buffer: None,
             digest,
+            read_timeout: None,
+            read_started: None,
             write_timeout: None,
             total_drain_timeout: None,
         })))
@@ -520,8 +528,25 @@ impl HttpSession {
 
     /// Read request body bytes. `None` when there is no more body to read.
     pub async fn read_body_bytes(&mut self) -> Result<Option<Bytes>> {
-        // TODO: timeout
-        let data = self.request_body_reader.data().await.transpose().or_err(
+        let read = self.request_body_reader.data();
+        let data = match self.read_timeout {
+            Some(limit) => {
+                let start = self.read_started.get_or_insert_with(Instant::now);
+                let result = match start.checked_add(limit) {
+                    Some(deadline) => tokio::time::timeout_at(deadline, read).await,
+                    None => Ok(read.await),
+                };
+                self.read_started = None;
+                result.map_err(|_| {
+                    Error::explain(
+                        ErrorType::ReadTimedout,
+                        format!("reading body, timeout: {limit:?}"),
+                    )
+                })?
+            }
+            None => read.await,
+        };
+        let data = data.transpose().or_err(
             ErrorType::ReadError,
             "while reading downstream request body",
         )?;
@@ -585,6 +610,17 @@ impl HttpSession {
             },
             None => self.do_drain_request_body().await,
         }
+    }
+
+    /// Set the idle budget for each request body read on this stream.
+    pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout;
+        self.read_started = None;
+    }
+
+    /// Get the request body read timeout for this stream.
+    pub(crate) fn get_read_timeout(&self) -> Option<Duration> {
+        self.read_timeout
     }
 
     /// Sets the downstream write timeout. This will trigger if we're unable
@@ -2132,8 +2168,13 @@ mod test {
                 http.write_body(server_body.into(), false).await.unwrap();
                 assert_eq!(http.body_bytes_sent(), 16);
 
-                // 3. Read the empty DATA frame carrying the request EOS.
+                // 3. A final empty DATA frame must still end a timed read.
+                let idle = Duration::from_secs(5);
+                http.set_read_timeout(Some(idle));
+                assert_eq!(http.get_read_timeout(), Some(idle));
                 http.read_body_or_idle(http.is_body_done()).await.unwrap();
+                assert!(http.is_body_done());
+                assert!(http.read_started.is_none());
 
                 // 4. Finish the response so the client can drain it to EOS and
                 //    close the stream cleanly instead of cancelling it.
