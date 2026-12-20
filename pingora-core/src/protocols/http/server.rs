@@ -53,6 +53,9 @@ impl ReusableHttpStream {
 }
 
 /// HTTP server session object for both HTTP/1.x and HTTP/2
+// Keep sessions inline: boxing H1 would add an allocation per connection and
+// change the public variant API. The size difference is intentional.
+#[allow(clippy::large_enum_variant)]
 pub enum Session<CS = ()>
 where
     CS: SessionCustom,
@@ -489,16 +492,17 @@ where
 
     /// Sets whether we ignore writing informational responses downstream.
     ///
-    /// For HTTP/1.1 this is a noop if the response is Upgrade or Continue and
-    /// Expect: 100-continue was set on the request.
+    /// HTTP/1.1 and HTTP/2 still send 100 Continue when the request has
+    /// `Expect: 100-continue`, so a client waiting to upload can proceed.
     ///
-    /// This is a noop for h2 because informational responses are always ignored.
+    /// HTTP/1.1 also preserves 101 Switching Protocols. HTTP/2 always ignores
+    /// 101 because switching protocols is not supported on HTTP/2.
     /// Subrequests will always proxy the info response and let the true downstream
     /// decide to ignore or not.
     pub fn set_ignore_info_resp(&mut self, ignore: bool) {
         match self {
             Self::H1(s) => s.set_ignore_info_resp(ignore),
-            Self::H2(_) => {} // always ignored
+            Self::H2(s) => s.set_ignore_info_resp(ignore),
             Self::Subrequest(_) => {}
             Self::Custom(_) => {} // always ignored
         }
