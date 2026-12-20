@@ -56,11 +56,20 @@ lets graceful termination finish once listeners have
 stopped accepting and accepted work is idle, while
 retaining the configured grace period as a deadline.
 
+## [Unreleased]
+
+### Fixed
+
+- Response compression skips codings with `q=0` in
+  `Accept-Encoding` and prefers higher weights among
+  available encoders. If a dictionary is missing, Pingora
+  tries the next acceptable coding. Equal weights keep
+  request order.
+
 ## Changes From Upstream
 
 The fork is based on upstream `main` at 4487f7b
-(0.9.0 plus the five commits above) with ten
-functional changes:
+(0.9.0 plus the five commits above).
 
 ### 1. Custom rustls `ServerConfig` support
 

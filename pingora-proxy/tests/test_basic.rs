@@ -744,7 +744,7 @@ async fn test_upstream_compression() {
 }
 
 #[tokio::test]
-async fn test_downstream_compression() {
+async fn test_downstream_compression() -> reqwest::Result<()> {
     init_proxy().await;
     let origin = HttpOrigin::bind(|_request| async {
         Response::builder()
@@ -756,22 +756,43 @@ async fn test_downstream_compression() {
     .unwrap();
     let origin_port = origin.addr().port().to_string();
 
-    // disable reqwest gzip support to check compression headers and body
-    // otherwise reqwest will decompress and strip the headers
+    // Disable automatic decompression so the headers and body stay intact.
     let client = reqwest::ClientBuilder::new().gzip(false).build().unwrap();
-    let res = client
-        .get("http://127.0.0.1:6147/no_compression")
-        .header("x-port", &origin_port)
-        // tell the test proxy to use downstream compression module instead of upstream
-        .header("x-downstream-compression", "1")
-        .header("accept-encoding", "gzip")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(res.headers().get("Content-Encoding").unwrap(), "gzip");
-    let body = res.bytes().await.unwrap();
-    assert!(body.len() < 32);
+    for encoding in ["gzip", "gzip;q=0.5, dcz, identity;q=0"] {
+        let res = client
+            .get("http://127.0.0.1:6147/no_compression")
+            .header("x-port", &origin_port)
+            .header("x-downstream-compression", "1")
+            .header(header::ACCEPT_ENCODING, encoding)
+            .send()
+            .await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            res.headers()
+                .get(header::CONTENT_ENCODING)
+                .is_some_and(|value| value == "gzip"),
+            "{encoding}"
+        );
+        let body = res.bytes().await?;
+        assert!(body.starts_with(&[0x1f, 0x8b]), "{encoding}");
+        assert!(body.len() < 32);
+    }
+
+    for encoding in ["gzip;q=0", "identity"] {
+        let res = client
+            .get("http://127.0.0.1:6147/no_compression")
+            .header("x-port", &origin_port)
+            .header("x-downstream-compression", "1")
+            .header(header::ACCEPT_ENCODING, encoding)
+            .send()
+            .await?;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            !res.headers().contains_key(header::CONTENT_ENCODING),
+            "{encoding}"
+        );
+        assert_eq!(res.bytes().await?.as_ref(), &[b'B'; 32], "{encoding}");
+    }
 
     // Next let reqwest decompress to validate the data
     let client = reqwest::ClientBuilder::new().gzip(true).build().unwrap();
@@ -786,6 +807,7 @@ async fn test_downstream_compression() {
     let body = res.bytes().await.unwrap();
     assert_eq!(body.as_ref(), &[b'B'; 32]);
     origin.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
