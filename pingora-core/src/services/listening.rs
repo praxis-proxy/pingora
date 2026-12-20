@@ -331,8 +331,12 @@ where
     /// no endpoints are configured, or `listeners_per_fd` is zero.
     ///
     /// A startup failure is terminal. Shut down the server and discard the
-    /// Unix `fds` table, which can contain descriptors closed during a partial
-    /// startup. Starting the same service again returns an error.
+    /// Unix `fds` table, which can contain descriptors already closed during
+    /// partial startup. Dropping the table leaves unadopted inherited sockets
+    /// open. If the process stays alive, track inherited descriptors separately
+    /// and close only those the listeners never adopted.
+    ///
+    /// Starting the same service again returns an error.
     ///
     /// # Panics
     ///
