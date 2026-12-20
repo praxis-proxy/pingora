@@ -225,9 +225,11 @@ by Peteskiis.
 the application's callback once every endpoint is
 listening and all accept tasks have been spawned.
 This includes sockets inherited on a graceful upgrade.
-If any endpoint fails to start, the caller receives
-the error without a readiness signal. The existing
-`Service::start_service()` entry point is unchanged.
+A bind error returns to the caller without a
+readiness signal. TLS setup can still panic, including
+when Rustls or s2n cannot load a certificate or key.
+The existing `Service::start_service()` entry point
+is unchanged.
 
 **Files:** `pingora-core/src/services/listening.rs`
 

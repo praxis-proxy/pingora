@@ -327,12 +327,17 @@ where
     ///
     /// # Errors
     ///
-    /// Returns a startup error without calling `ready` if any listener fails to
-    /// start, no endpoints are configured, or `listeners_per_fd` is zero.
+    /// Returns an error without calling `ready` if a socket fails to bind,
+    /// no endpoints are configured, or `listeners_per_fd` is zero.
     ///
     /// A startup failure is terminal. Shut down the server and discard the
     /// Unix `fds` table, which can contain descriptors closed during a partial
     /// startup. Starting the same service again returns an error.
+    ///
+    /// # Panics
+    ///
+    /// TLS setup can panic after a socket binds. For example, Rustls and s2n
+    /// load certificate and key files at startup and panic if loading fails.
     ///
     /// [`ServiceReadyNotifier`]: crate::services::ServiceReadyNotifier
     pub async fn start_service_with_ready<Ready: FnOnce() + Send>(
