@@ -63,6 +63,10 @@ async fn ready_waits_for_both_inherited_and_new_sockets() -> TestResult {
             events.accepted.notified().await;
         }
 
+        assert!(
+            events.cleaned_up.notified().now_or_never().is_none(),
+            "application cleanup must wait until shutdown"
+        );
         stop.send(true)?;
         serving.await?;
         assert!(events.cleaned_up.notified().now_or_never().is_some());
