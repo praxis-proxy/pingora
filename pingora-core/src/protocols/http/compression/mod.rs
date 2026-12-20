@@ -313,7 +313,6 @@ impl ResponseCompressionCtx {
             CtxInner::HeaderPhase {
                 decompress_enable,
                 accept_encoding,
-                encoding_levels: levels,
                 connect_req,
                 ..
             } => {
@@ -325,13 +324,13 @@ impl ResponseCompressionCtx {
                 if is_connect_tunnel(*connect_req, resp) {
                     return false;
                 }
-                match decide_action(resp, accept_encoding, levels) {
+                match decide_action(resp, accept_encoding) {
                     Action::Decompress(algorithm) => {
                         // mirrors `algorithm.decompressor(decompress_enable[idx]).is_some()`
                         // in the response header filter, without building the decompressor
                         decompress_enable[algorithm.index()] && algorithm.can_decompress()
                     }
-                    Action::Noop | Action::Compress(_) => false,
+                    Action::Noop | Action::Compress => false,
                 }
             }
             // the response header was already filtered, whatever it decided is done
@@ -385,40 +384,38 @@ impl ResponseCompressionCtx {
                     add_vary_header(resp, &http::header::ACCEPT_ENCODING);
                 }
 
-                let action = decide_action(resp, accept_encoding, levels);
+                let action = decide_action(resp, accept_encoding);
                 debug!("compression action: {action:?}");
-                let (encoder, preserve_etag) = match action {
-                    Action::Noop => (None, false),
-                    Action::Compress(algorithm) => {
+                let encoder = match action {
+                    Action::Noop => None,
+                    // Try codings in preference order. Even an enabled encoder
+                    // can be unavailable, e.g. DCZ without a selected dictionary.
+                    Action::Compress => accept_encoding.iter().find_map(|&algorithm| {
                         let idx = algorithm.index();
                         let compressor = match algorithm {
                             Algorithm::Dcz => {
-                                // RFC 9842: dictionary-compressed responses vary on
-                                // Available-Dictionary so caches don't serve this variant
-                                // to clients with a different or missing dictionary.
-                                let enc = dictionary.as_ref().and_then(|d| {
-                                    algorithm.maybe_compressor_with_dictionary(levels[idx], d)
-                                });
-                                if enc.is_some() {
-                                    add_vary_header(resp, &AVAILABLE_DICTIONARY);
-                                }
+                                let enc = algorithm.maybe_compressor_with_dictionary(
+                                    levels[idx],
+                                    dictionary.as_ref()?,
+                                )?;
+                                // Only a DCZ response depends on the selected dictionary.
+                                add_vary_header(resp, &AVAILABLE_DICTIONARY);
                                 enc
                             }
-                            _ => algorithm.compressor(levels[idx]),
+                            _ => algorithm.compressor(levels[idx])?,
                         };
-                        (compressor, preserve_etag[idx])
-                    }
+                        adjust_response_header(resp, Some(algorithm), preserve_etag[idx]);
+                        Some(compressor)
+                    }),
                     Action::Decompress(algorithm) => {
                         let idx = algorithm.index();
-                        (
-                            algorithm.decompressor(decompress_enable[idx]),
-                            preserve_etag[idx],
-                        )
+                        let decoder = algorithm.decompressor(decompress_enable[idx]);
+                        if decoder.is_some() {
+                            adjust_response_header(resp, None, preserve_etag[idx]);
+                        }
+                        decoder
                     }
                 };
-                if encoder.is_some() {
-                    adjust_response_header(resp, &action, preserve_etag);
-                }
                 self.0 = CtxInner::BodyPhase(encoder);
             }
             CtxInner::BodyPhase(_) => panic!("Wrong phase: BodyPhase"),
@@ -614,7 +611,7 @@ impl From<&str> for Algorithm {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Action {
     Noop, // do nothing, e.g. when the input is already gzip
-    Compress(Algorithm),
+    Compress,
     Decompress(Algorithm),
 }
 
@@ -830,11 +827,7 @@ fn is_connect_tunnel(connect_req: bool, resp: &ResponseHeader) -> bool {
     connect_req && resp.status.is_success()
 }
 
-fn decide_action(
-    resp: &ResponseHeader,
-    accept_encoding: &[Algorithm],
-    levels: &[u32; Algorithm::COUNT],
-) -> Action {
+fn decide_action(resp: &ResponseHeader, accept_encoding: &[Algorithm]) -> Action {
     use http::header::CONTENT_ENCODING;
 
     let content_encoding = if let Some(ce) = resp.headers.get(CONTENT_ENCODING) {
@@ -865,16 +858,7 @@ fn decide_action(
     } else if accept_encoding.is_empty() || !compressible(resp) {
         Action::Noop
     } else {
-        accept_encoding
-            .iter()
-            .copied()
-            .find(|algorithm| match algorithm {
-                Algorithm::Gzip | Algorithm::Brotli | Algorithm::Zstd | Algorithm::Dcz => levels
-                    .get(algorithm.index())
-                    .is_some_and(|level| *level != 0),
-                Algorithm::Any | Algorithm::Dcb | Algorithm::Other => false,
-            })
-            .map_or(Action::Noop, Action::Compress)
+        Action::Compress
     }
 }
 
@@ -882,10 +866,6 @@ fn decide_action(
 fn test_decide_action() {
     use Action::*;
     use Algorithm::*;
-
-    let decide_action = |resp: &ResponseHeader, accepted: &[Algorithm]| {
-        decide_action(resp, accepted, &[1; Algorithm::COUNT])
-    };
 
     let header = ResponseHeader::build(200, None).unwrap();
     // no compression asked, no compression needed
@@ -908,7 +888,7 @@ fn test_decide_action() {
     let mut header = ResponseHeader::build(200, None).unwrap();
     header.insert_header("content-length", "20").unwrap();
     header.insert_header("content-type", "text/html").unwrap();
-    assert_eq!(decide_action(&header, &[Gzip]), Compress(Gzip));
+    assert_eq!(decide_action(&header, &[Gzip]), Compress);
 
     // too small
     let mut header = ResponseHeader::build(200, None).unwrap();
@@ -1349,7 +1329,13 @@ fn test_add_vary_header() {
     );
 }
 
-fn adjust_response_header(resp: &mut ResponseHeader, action: &Action, preserve_etag: bool) {
+/// Apply the selected content coding after encoder setup succeeds. A decoder
+/// restores the unencoded representation, so its output coding is `None`.
+fn adjust_response_header(
+    resp: &mut ResponseHeader,
+    coding: Option<Algorithm>,
+    preserve_etag: bool,
+) {
     use http::header::{
         HeaderValue, ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, ETAG, TRANSFER_ENCODING,
     };
@@ -1392,29 +1378,23 @@ fn adjust_response_header(resp: &mut ResponseHeader, action: &Action, preserve_e
         }
     }
 
-    match action {
-        Action::Noop => { /* do nothing */ }
-        Action::Decompress(_) => {
-            resp.remove_header(&CONTENT_ENCODING);
-            set_stream_headers(resp);
-            if !preserve_etag {
-                weaken_or_clear_etag(resp);
-            }
-        }
-        Action::Compress(a) => {
-            resp.insert_header(&CONTENT_ENCODING, HeaderValue::from_static(a.as_str()))
-                .unwrap();
-            set_stream_headers(resp);
-            if !preserve_etag {
-                weaken_or_clear_etag(resp);
-            }
-        }
+    if let Some(algorithm) = coding {
+        resp.insert_header(
+            &CONTENT_ENCODING,
+            HeaderValue::from_static(algorithm.as_str()),
+        )
+        .unwrap();
+    } else {
+        resp.remove_header(&CONTENT_ENCODING);
+    }
+    set_stream_headers(resp);
+    if !preserve_etag {
+        weaken_or_clear_etag(resp);
     }
 }
 
 #[test]
 fn test_adjust_response_header() {
-    use Action::*;
     use Algorithm::*;
 
     // noop
@@ -1423,7 +1403,8 @@ fn test_adjust_response_header() {
     header.insert_header("content-encoding", "gzip").unwrap();
     header.insert_header("accept-ranges", "bytes").unwrap();
     header.insert_header("etag", "\"abc123\"").unwrap();
-    adjust_response_header(&mut header, &Noop, false);
+    let mut ctx = ctx_for_test(3, true, Some("gzip"));
+    ctx.response_header_filter(&mut header, false);
     assert_eq!(
         header.headers.get("content-encoding").unwrap().as_bytes(),
         b"gzip"
@@ -1444,7 +1425,7 @@ fn test_adjust_response_header() {
     header.insert_header("content-encoding", "gzip").unwrap();
     header.insert_header("accept-ranges", "bytes").unwrap();
     header.insert_header("etag", "\"abc123\"").unwrap();
-    adjust_response_header(&mut header, &Decompress(Gzip), false);
+    adjust_response_header(&mut header, None, false);
     assert!(header.headers.get("content-encoding").is_none());
     assert!(header.headers.get("content-length").is_none());
     assert_eq!(
@@ -1458,7 +1439,7 @@ fn test_adjust_response_header() {
     );
     // when preserve_etag on, strong etag is kept
     header.insert_header("etag", "\"abc123\"").unwrap();
-    adjust_response_header(&mut header, &Decompress(Gzip), true);
+    adjust_response_header(&mut header, None, true);
     assert_eq!(
         header.headers.get("etag").unwrap().as_bytes(),
         b"\"abc123\""
@@ -1470,7 +1451,7 @@ fn test_adjust_response_header() {
     header.insert_header("accept-ranges", "bytes").unwrap();
     // try invalid etag, should be cleared
     header.insert_header("etag", "abc123").unwrap();
-    adjust_response_header(&mut header, &Compress(Gzip), false);
+    adjust_response_header(&mut header, Some(Gzip), false);
     assert_eq!(
         header.headers.get("content-encoding").unwrap().as_bytes(),
         b"gzip"
@@ -1484,7 +1465,7 @@ fn test_adjust_response_header() {
     assert!(header.headers.get("etag").is_none());
     // when preserve_etag on, etag is kept
     header.insert_header("etag", "abc123").unwrap();
-    adjust_response_header(&mut header, &Compress(Gzip), true);
+    adjust_response_header(&mut header, Some(Gzip), true);
     assert_eq!(header.headers.get("etag").unwrap().as_bytes(), b"abc123");
 }
 
@@ -1575,27 +1556,33 @@ mod tests_dictionary_compression {
     }
 
     #[test]
-    fn dcz_no_fallback_without_dictionary() {
-        let mut ctx = ResponseCompressionCtx::new(3, false, false);
+    fn dcz_without_dictionary_falls_back_to_the_next_usable_coding() -> Result<()> {
+        for (accept, fallback) in [
+            ("gzip;q=0.5, dcz, identity;q=0", Algorithm::Gzip),
+            ("dcz, br, gzip", Algorithm::Brotli),
+        ] {
+            let mut ctx = ctx_for_test(3, false, Some(accept));
+            ctx.adjust_algorithm_preserve_etag(fallback, true);
+            let mut resp = resp_for_test(200, None);
+            resp.insert_header("etag", r#""original""#)?;
+            ctx.response_header_filter(&mut resp, false);
 
-        let mut req = RequestHeader::build("GET", b"/test.js", None).unwrap();
-        req.insert_header("accept-encoding", "dcz, br, gzip")
-            .unwrap();
-        ctx.request_filter(&req);
-
-        let mut resp = ResponseHeader::build(200, None).unwrap();
-        resp.insert_header("content-type", "application/javascript")
-            .unwrap();
-        resp.insert_header("content-length", "1000").unwrap();
-        ctx.response_header_filter(&mut resp, false);
-
-        // dcz first but no dictionary, no automatic fallback
-        assert!(resp.headers.get("content-encoding").is_none());
-        // No compression → no Vary: available-dictionary.
-        assert!(!resp.headers.get_all("vary").iter().any(|v| v
-            .as_bytes()
-            .split(|b| *b == b',')
-            .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"available-dictionary"))));
+            assert!(
+                resp.headers
+                    .get("content-encoding")
+                    .is_some_and(|value| value == fallback.as_str()),
+                "{accept}"
+            );
+            assert!(resp
+                .headers
+                .get("etag")
+                .is_some_and(|value| value == r#""original""#));
+            assert!(!resp.headers.get_all("vary").iter().any(|v| v
+                .as_bytes()
+                .split(|b| *b == b',')
+                .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"available-dictionary"))));
+        }
+        Ok(())
     }
 
     #[test]

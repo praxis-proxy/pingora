@@ -62,7 +62,9 @@ retaining the configured grace period as a deadline.
 
 - Response compression skips codings with `q=0` in
   `Accept-Encoding` and prefers higher weights among
-  enabled encoders. Equal weights keep request order.
+  available encoders. If a dictionary is missing, Pingora
+  tries the next acceptable coding. Equal weights keep
+  request order.
 
 ## Changes From Upstream
 
