@@ -66,13 +66,12 @@ fn test_with_provider(
     let mut conn = rustls::ClientConnection::new(Arc::new(config), server_name).unwrap();
     let mut tls = rustls::Stream::new(&mut conn, &mut sock);
     tls.write_all(server::REQUEST).unwrap();
-    tls.flush().unwrap();
+    let ciphersuite = tls.conn.negotiated_cipher_suite().unwrap();
 
     let mut response = Vec::new();
     tls.read_to_end(&mut response).unwrap();
     assert_eq!(response, server::RESPONSE);
-
-    tls.conn.negotiated_cipher_suite().unwrap().suite()
+    ciphersuite.suite()
 }
 
 #[rstest]

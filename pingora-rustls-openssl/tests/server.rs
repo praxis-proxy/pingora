@@ -4,29 +4,16 @@ use std::sync::Arc;
 
 use openssl::pkey::PKey;
 use rcgen::SignatureAlgorithm;
+use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
-/// HTTP request sent by the loopback client.
-pub(crate) const REQUEST: &[u8] = concat!(
-    "GET / HTTP/1.1\r\n",
-    "Host: localhost\r\n",
-    "Connection: close\r\n",
-    "Accept-Encoding: identity\r\n",
-    "\r\n"
-)
-.as_bytes();
+/// The server waits for this entire request before sending close_notify.
+pub const REQUEST: &[u8] =
+    b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n";
 
-/// HTTP response sent after receiving the request.
-pub(crate) const RESPONSE: &[u8] = concat!(
-    "HTTP/1.1 200 OK\r\n",
-    "Connection: Closed\r\n",
-    "Content-Type: text/html\r\n",
-    "\r\n",
-    "<h1>Hello World!</h1>\r\n"
-)
-.as_bytes();
+/// The client reads this response through the clean TLS shutdown.
+pub const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<h1>Hello World!</h1>\r\n";
 
 /// Algorithm to use for the server keypair. Required to workaround
 /// https://github.com/openssl/openssl/issues/10468 and rcgen::SignatureAlgorithm not
@@ -64,14 +51,12 @@ pub fn start_server(
     let listener = std::net::TcpListener::bind("[::]:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let conn = ServerConnection::new(server_config).unwrap();
-        let mut tls = StreamOwned::new(conn, stream);
-
+        let mut stream = listener.incoming().next().unwrap().unwrap();
+        let mut conn = rustls::ServerConnection::new(server_config).unwrap();
+        let mut tls = rustls::Stream::new(&mut conn, &mut stream);
         let mut request = [0; REQUEST.len()];
         tls.read_exact(&mut request).unwrap();
-        assert_eq!(request.as_slice(), REQUEST);
-
+        assert_eq!(request, REQUEST);
         tls.write_all(RESPONSE).unwrap();
         tls.conn.send_close_notify();
         tls.flush().unwrap();

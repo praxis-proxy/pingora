@@ -73,6 +73,13 @@ impl ProxyTaskState {
     }
 }
 
+/// Keep retry state in the existing digest allocation so it does not
+/// increase the inline size of every HTTP session variant.
+struct SessionMetadata {
+    digest: Digest,
+    retry_buffer: Option<FixedBuffer>,
+}
+
 /// The HTTP 1.x server session
 pub struct HttpSession {
     underlying_stream: Stream,
@@ -109,13 +116,10 @@ pub struct HttpSession {
     response_written: Option<Box<ResponseHeader>>,
     /// The parsed request header
     request_header: Option<Box<RequestHeader>>,
-    /// An internal buffer that holds a copy of the request body up to a certain size
-    retry_buffer: Option<FixedBuffer>,
     /// Whether this session is an upgraded session. This flag is calculated when sending the
     /// response header to the client.
     upgraded: bool,
-    /// Digest to track underlying connection metrics
-    digest: Box<Digest>,
+    metadata: Box<SessionMetadata>,
     /// Minimum send rate to the client
     min_send_rate: Option<usize>,
     /// When this is enabled informational response headers will not be proxied downstream
@@ -172,12 +176,12 @@ impl HttpSession {
     /// any other operations.
     pub fn new(underlying_stream: Stream) -> Self {
         // TODO: maybe we should put digest in the connection itself
-        let digest = Box::new(Digest {
+        let digest = Digest {
             ssl_digest: underlying_stream.get_ssl_digest(),
             timing_digest: underlying_stream.get_timing_digest(),
             proxy_digest: underlying_stream.get_proxy_digest(),
             socket_digest: underlying_stream.get_socket_digest(),
-        });
+        };
 
         HttpSession {
             underlying_stream,
@@ -197,9 +201,11 @@ impl HttpSession {
             total_drain_timeout: None,
             body_bytes_sent: 0,
             body_bytes_read: 0,
-            retry_buffer: None,
             upgraded: false,
-            digest,
+            metadata: Box::new(SessionMetadata {
+                digest,
+                retry_buffer: None,
+            }),
             min_send_rate: None,
             ignore_info_resp: false,
             // default on to avoid rejecting requests after body as pipelined
@@ -596,7 +602,7 @@ impl HttpSession {
         Ok(read.map(|b| {
             let bytes = Bytes::copy_from_slice(self.get_body(&b));
             self.body_bytes_read += bytes.len();
-            if let Some(buffer) = self.retry_buffer.as_mut() {
+            if let Some(buffer) = self.metadata.retry_buffer.as_mut() {
                 buffer.write_to_buffer(&bytes);
             }
             bytes
@@ -1181,7 +1187,7 @@ impl HttpSession {
     fn init_body_reader(&mut self) {
         if self.body_reader.need_init() {
             // reset retry buffer
-            if let Some(buffer) = self.retry_buffer.as_mut() {
+            if let Some(buffer) = self.metadata.retry_buffer.as_mut() {
                 buffer.clear();
             }
 
@@ -1216,19 +1222,20 @@ impl HttpSession {
     }
 
     pub fn retry_buffer_truncated(&self) -> bool {
-        self.retry_buffer
+        self.metadata
+            .retry_buffer
             .as_ref()
             .map_or_else(|| false, |r| r.is_truncated())
     }
 
     pub fn enable_retry_buffering(&mut self) {
-        if self.retry_buffer.is_none() {
-            self.retry_buffer = Some(FixedBuffer::new(BODY_BUF_LIMIT))
+        if self.metadata.retry_buffer.is_none() {
+            self.metadata.retry_buffer = Some(FixedBuffer::new(BODY_BUF_LIMIT))
         }
     }
 
     pub fn get_retry_buffer(&self) -> Option<Bytes> {
-        self.retry_buffer.as_ref().and_then(|b| {
+        self.metadata.retry_buffer.as_ref().and_then(|b| {
             if b.is_truncated() {
                 None
             } else {
@@ -1499,12 +1506,12 @@ impl HttpSession {
 
     /// Return the [Digest] of the connection.
     pub fn digest(&self) -> &Digest {
-        &self.digest
+        &self.metadata.digest
     }
 
     /// Return a mutable [Digest] reference for the connection.
     pub fn digest_mut(&mut self) -> &mut Digest {
-        &mut self.digest
+        &mut self.metadata.digest
     }
 
     /// Return the client (peer) address of the underlying connection.
@@ -1996,6 +2003,26 @@ mod tests_stream {
         assert_eq!(Version::HTTP_11, http_stream.req_header().version);
 
         assert_eq!(b"pingora.org", http_stream.get_header_bytes("Host"));
+    }
+
+    #[tokio::test]
+    async fn retry_buffer_preserves_only_complete_bodies_within_limit() {
+        for len in [BODY_BUF_LIMIT, BODY_BUF_LIMIT + 1] {
+            let header = format!("POST / HTTP/1.1\r\nContent-Length: {len}\r\n\r\n");
+            let body = vec![b'x'; len];
+            let io = Builder::new().read(header.as_bytes()).read(&body).build();
+            let mut session = HttpSession::new(Box::new(io));
+            session.read_request().await.unwrap().unwrap();
+            assert!(session.get_retry_buffer().is_none());
+            session.enable_retry_buffering();
+            while session.read_body_bytes().await.unwrap().is_some() {}
+            session.enable_retry_buffering();
+            assert_eq!(session.retry_buffer_truncated(), len > BODY_BUF_LIMIT);
+            assert_eq!(
+                session.get_retry_buffer().as_deref(),
+                (len <= BODY_BUF_LIMIT).then_some(body.as_slice())
+            );
+        }
     }
 
     #[tokio::test]
