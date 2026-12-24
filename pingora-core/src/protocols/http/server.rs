@@ -232,6 +232,35 @@ where
         }
     }
 
+    /// Write the response header to client, forwarding the end-of-stream
+    /// decision to protocols that frame it in the header block (HTTP/2,
+    /// custom sessions).
+    ///
+    /// HTTP/1 and subrequests ignore the flag. Pass `true` on HTTP/2
+    /// or a custom session only when this header completes the response
+    /// and no body data or trailers will follow: an HTTP/2 response can
+    /// carry trailers without any DATA, and ending the stream on the
+    /// initial HEADERS would make the later trailer write silently
+    /// discard them.
+    pub async fn write_response_header_with_end(
+        &mut self,
+        resp: Box<ResponseHeader>,
+        end_of_stream: bool,
+    ) -> Result<()> {
+        match self {
+            Self::H1(s) => {
+                s.write_response_header(resp).await?;
+                Ok(())
+            }
+            Self::H2(s) => s.write_response_header(resp, end_of_stream),
+            Self::Subrequest(s) => {
+                s.write_response_header(resp).await?;
+                Ok(())
+            }
+            Self::Custom(s) => s.write_response_header(resp, end_of_stream).await,
+        }
+    }
+
     /// Similar to `write_response_header()`, this fn will clone the `resp` internally
     pub async fn write_response_header_ref(&mut self, resp: &ResponseHeader) -> Result<()> {
         match self {
@@ -661,11 +690,16 @@ where
             }
         }
 
-        self.write_response_header(Box::new(resp)).await?;
-
         if !body.is_empty() {
+            self.write_response_header(Box::new(resp)).await?;
             self.write_response_body(body, true).await?;
         } else {
+            // A bodyless error response is complete once its header is
+            // written: end the stream on the header itself instead of
+            // relying on finish_body(), which would close an HTTP/2
+            // stream with a trailing empty DATA frame.
+            self.write_response_header_with_end(Box::new(resp), true)
+                .await?;
             self.finish_body().await?;
         }
 
