@@ -67,6 +67,10 @@ pub struct CTX {
     upstream_client_addr: Option<SocketAddr>,
     upstream_server_addr: Option<SocketAddr>,
     pre_consumed_body: Option<Bytes>,
+    /// Whether the hold e2e tests already verified the stash on the first
+    /// nonempty body chunk of this request. The stash is consumed when the
+    /// first chunk flushes, so the check must not repeat on later chunks.
+    hold_stash_checked: bool,
 }
 
 // Common logic for both ProxyHttp(s) types
@@ -384,27 +388,33 @@ impl ProxyHttp for ExampleProxyHttp {
         session: &mut Session,
         body: &mut Option<Bytes>,
         _end_of_stream: bool,
-        _ctx: &mut Self::CTX,
+        ctx: &mut Self::CTX,
     ) -> Result<Option<Duration>> {
         let has_data = body.as_ref().is_some_and(|b| !b.is_empty());
         if !has_data {
             return Ok(None);
         }
         // In-band assertion for the hold e2e tests: with the hold armed and
-        // an origin that separates head and body, the first body data must
+        // an origin that separates head and body, the FIRST body data must
         // find the response header still held. If nothing was stashed the
         // test would pass without exercising the hold at all, so fail with
-        // a distinct status the tests can detect.
+        // a distinct status the tests can detect. The first chunk consumes
+        // the stash, so only check once: a later chunk must pass through
+        // untouched instead of failing here and truncating the response.
         if session
             .req_header()
             .headers
             .contains_key("x-hold-response-header")
-            && session.held_response_header().is_none()
+            && session.req_header().method != http::Method::CONNECT
+            && !ctx.hold_stash_checked
         {
-            return Err(Error::explain(
-                HTTPStatus(502),
-                "test: expected the response header to be held at body time",
-            ));
+            ctx.hold_stash_checked = true;
+            if session.held_response_header().is_none() {
+                return Err(Error::explain(
+                    HTTPStatus(502),
+                    "test: expected the response header to be held at body time",
+                ));
+            }
         }
         // Test-only hook: reject the response once body data arrives.
         // Combined with `x-hold-response-header` this exercises replacing
@@ -1082,15 +1092,18 @@ impl ProxyHttp for ExampleProxyCache {
     {
         // In-band assertion for the queued-path hold test: with the hold
         // armed on a cache miss and an origin that separates head and body,
-        // the first body data must find the response header still held.
-        if ctx.hold_expect_stash
-            && body.as_ref().is_some_and(|b| !b.is_empty())
-            && session.held_response_header().is_none()
-        {
-            return Err(Error::explain(
-                HTTPStatus(502),
-                "test: expected the response header to be held at body time",
-            ));
+        // the FIRST body data must find the response header still held.
+        // The first chunk consumes the stash, so only check once: a later
+        // chunk must pass through untouched instead of failing here and
+        // truncating the response.
+        if ctx.hold_expect_stash && body.as_ref().is_some_and(|b| !b.is_empty()) {
+            let expect_stash = std::mem::replace(&mut ctx.hold_expect_stash, false);
+            if expect_stash && session.held_response_header().is_none() {
+                return Err(Error::explain(
+                    HTTPStatus(502),
+                    "test: expected the response header to be held at body time",
+                ));
+            }
         }
         Ok(None)
     }
@@ -1208,6 +1221,18 @@ fn test_main() {
     http_logic.server_options = Some(http_server_options);
     proxy_service_http_connect.add_tcp("0.0.0.0:6160");
 
+    // H2C downstream with CONNECT enabled, for the HTTP/2 CONNECT
+    // response-header hold test: the client waits for the 2xx HEADERS
+    // before sending its first tunnel DATA.
+    let mut proxy_service_h2c_connect =
+        pingora_proxy::http_proxy_service(&my_server.configuration, ExampleProxyHttp {});
+    let http_logic = proxy_service_h2c_connect.app_logic_mut().unwrap();
+    let mut http_server_options = HttpServerOptions::default();
+    http_server_options.h2c = true;
+    http_server_options.allow_connect_method_proxying = true;
+    http_logic.server_options = Some(http_server_options);
+    proxy_service_h2c_connect.add_tcp("0.0.0.0:6161");
+
     let mut proxy_service_h2c =
         pingora_proxy::http_proxy_service(&my_server.configuration, ExampleProxyHttp {});
 
@@ -1261,6 +1286,7 @@ fn test_main() {
         Box::new(proxy_service_h2c),
         Box::new(proxy_service_http),
         Box::new(proxy_service_http_connect),
+        Box::new(proxy_service_h2c_connect),
         Box::new(proxy_service_cache),
         Box::new(proxy_service_cache_h2c),
     ];
@@ -1421,7 +1447,12 @@ pub async fn delayed_body_origin(delay_ms: u64) -> std::io::Result<std::net::Soc
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                let _ = stream.write_all(b"Hello World!\n").await;
+                // Two chunks: the first consumes the held header, the
+                // second must pass through the body filters untouched and
+                // arrive intact downstream.
+                let _ = stream.write_all(b"Hello ").await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = stream.write_all(b"World!\n").await;
             });
         }
     });

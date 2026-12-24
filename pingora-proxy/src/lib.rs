@@ -723,8 +723,15 @@ where
                 // A 2xx to CONNECT switches an HTTP/1.x downstream to
                 // tunnel mode: every later task is raw tunnel data, so the
                 // head must commit immediately instead of being held.
+                // An HTTP/2 CONNECT tunnel stays framed in DATA tasks, but
+                // the client still waits for the 2xx HEADERS before
+                // sending its first DATA: holding them would deadlock
+                // both sides, so successful H2 CONNECT heads also bypass.
                 HttpTask::Header(header, end)
-                    if self.downstream_session.is_connect_tunnel_resp(&header) =>
+                    if self.downstream_session.is_connect_tunnel_resp(&header)
+                        || (self.downstream_session.is_http2()
+                            && self.req_header().method == Method::CONNECT
+                            && header.status.is_success()) =>
                 {
                     self.held_response_header = None;
                     out.push(HttpTask::Header(header, end));
@@ -1578,6 +1585,13 @@ where
 
             match e {
                 Some(error) => {
+                    // The failed attempt may have stashed a header without
+                    // a `Failed` task ever reaching the task writer (e.g.
+                    // a body filter rejection): clear it now so the failed
+                    // attempt's header is not visible through
+                    // `held_response_header()` to error_while_proxy and
+                    // later fallback hooks.
+                    session.held_response_header = None;
                     let retry = error.retry();
                     // only log error that will be retried here, the final error will be logged below
                     if retry

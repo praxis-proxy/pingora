@@ -934,25 +934,43 @@ async fn test_response_header_hold_reject_replaces_entire_response_h1() {
     stream.write_all(request.as_bytes()).await.unwrap();
 
     // fail_to_proxy never allows downstream reuse, so the server closes
-    // the connection after the error response. Bound the wait anyway so
-    // a regression that strands the response fails instead of hanging.
+    // the connection after the error response. The response must complete
+    // within the deadline: a regression that strands or truncates it
+    // fails here instead of passing on a timeout.
     let mut buf = Vec::new();
+    let mut eof = false;
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
     loop {
         let mut chunk = [0u8; 4096];
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, stream.read(&mut chunk)).await {
-            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(0)) => {
+                eof = true;
+                break;
+            }
+            Err(_) => break,
             Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
             Ok(Err(e)) => panic!("downstream read failed: {e}"),
         }
     }
 
     let resp = String::from_utf8_lossy(&buf);
+    assert!(
+        eof,
+        "the error response must complete within the deadline, got: {resp}"
+    );
     let status_line = resp.lines().next().unwrap_or("");
     assert!(
         status_line.contains(" 500 "),
         "expected the error response to replace the held response, got: {resp}"
+    );
+    assert!(
+        resp.ends_with("\r\n\r\n"),
+        "the error response must be complete and carry no body, got: {resp}"
+    );
+    assert!(
+        !resp.contains("Hello World!"),
+        "the upstream body must not ride along with the error response, got: {resp}"
     );
     assert!(
         !resp.contains(" 200 "),
@@ -1029,9 +1047,16 @@ async fn test_response_header_hold_reject_replaces_entire_response_h2() {
         head.headers.get("x-hold-armed").is_none(),
         "the stashed upstream header must never reach the wire"
     );
+    // The rejection must produce a complete, bodyless error response: a
+    // truncated upstream body must not ride along as the 500's payload.
+    let mut payload = Vec::new();
     while let Some(chunk) = body.data().await {
-        chunk.unwrap();
+        payload.extend_from_slice(&chunk.unwrap());
     }
+    assert!(
+        payload.is_empty(),
+        "the error response must carry no body, got {payload:?}"
+    );
     assert!(body.is_end_stream());
 }
 
@@ -1123,6 +1148,93 @@ async fn test_connect_proxying_allowed_h1_without_host() {
     let status_line = resp.lines().next().unwrap_or("");
     assert!(status_line.contains(" 200 "), "{resp:?}");
     assert!(resp.ends_with("ok"), "{resp:?}");
+}
+
+/// An HTTP/2 CONNECT client waits for the 2xx HEADERS before sending its
+/// first tunnel DATA. With the hold armed, a successful H2 CONNECT head must
+/// bypass the stash: the tunnel DATA that would flush it cannot arrive until
+/// the head is sent, so holding it deadlocks both sides. This test mirrors
+/// a real client — it sends DATA only after reading the 2xx.
+#[tokio::test]
+async fn test_response_header_hold_bypasses_h2_connect_success() {
+    // init_proxy (not init): the test brings its own origin, so the
+    // docker-based mock origin is not needed.
+    init_proxy().await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+
+    // CONNECT origin speaking HTTP/2 (h2<->h2 is the supported tunnel
+    // combination): answer the tunnel head, then echo tunnel DATA. The
+    // echo handler runs in its own task while this one keeps polling the
+    // connection, which is what flushes the frames.
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut h2s = h2::server::handshake(socket).await.unwrap();
+        let (request, mut respond) = h2s.accept().await.unwrap().unwrap();
+
+        let echo = tokio::spawn(async move {
+            let (_parts, mut recv) = request.into_parts();
+            let response = Response::builder().status(200).body(()).unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            while let Some(chunk) = recv.data().await {
+                let mut chunk = chunk.unwrap();
+                let _ = recv.flow_control().release_capacity(chunk.len());
+                while !chunk.is_empty() {
+                    send.reserve_capacity(chunk.len());
+                    let cnt = futures_util::future::poll_fn(|cx| send.poll_capacity(cx))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    send.send_data(chunk.split_to(cnt), false).unwrap();
+                }
+            }
+        });
+
+        // Drive the h2 connection while the echo runs.
+        while h2s.accept().await.is_some() {}
+        let _ = echo.await;
+    });
+
+    let tcp = TcpStream::connect("127.0.0.1:6161").await.unwrap();
+    let (mut h2, connection) = client::handshake(tcp).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let request = Request::builder()
+        .method("CONNECT")
+        .uri("pingora.org:443")
+        .header("x-port", upstream_addr.port().to_string())
+        .header("x-h2", "true")
+        .header("x-hold-response-header", "1")
+        .body(())
+        .unwrap();
+    let (response, mut send) = h2.send_request(request, false).unwrap();
+    // A real CONNECT client cannot send DATA before the 2xx: if the hold
+    // stashed the head this await would hang, so bound it.
+    let (head, mut body) = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+        .await
+        .expect("the 2xx CONNECT head must not be held back")
+        .unwrap()
+        .into_parts();
+    assert_eq!(head.status.as_u16(), 200);
+    assert_eq!(
+        head.headers["x-hold-armed"], "1",
+        "the head must be the one the hold was armed for"
+    );
+
+    // Tunnel data flows only after the head: prove both directions work.
+    send.send_data(Bytes::from_static(b"ping"), false).unwrap();
+    let mut echoed = Vec::new();
+    while echoed != b"ping"[..] {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), body.data())
+            .await
+            .expect("tunnel echo within the deadline")
+            .unwrap()
+            .unwrap();
+        echoed.extend_from_slice(&chunk);
+    }
 }
 
 /// Read until the bytes received end with `suffix`, or the peer closes.

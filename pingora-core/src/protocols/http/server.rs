@@ -236,10 +236,12 @@ where
     /// decision to protocols that frame it in the header block (HTTP/2,
     /// custom sessions).
     ///
-    /// HTTP/1 derives completion from framing headers and connection state,
-    /// so the flag is ignored there. Use this when no body chunk follows: a
-    /// body-less response on HTTP/2 must carry `END_STREAM` on its `HEADERS`
-    /// frame, or the client sees a response that never completes.
+    /// HTTP/1 and subrequests ignore the flag. Pass `true` on HTTP/2
+    /// or a custom session only when this header completes the response
+    /// and no body data or trailers will follow: an HTTP/2 response can
+    /// carry trailers without any DATA, and ending the stream on the
+    /// initial HEADERS would make the later trailer write silently
+    /// discard them.
     pub async fn write_response_header_with_end(
         &mut self,
         resp: Box<ResponseHeader>,
